@@ -98,6 +98,12 @@ async function initializeStorage() {
       position INTEGER NOT NULL
     )
   `);
+  // Shopify may retry webhook deliveries; enforce one stored row per Shopify order.
+  await pool.query(`
+    CREATE UNIQUE INDEX IF NOT EXISTS rifna_orders_shopify_order_id_unique
+    ON rifna_orders ((order_data->>'shopifyOrderId'))
+    WHERE order_data ? 'shopifyOrderId'
+  `);
   const result = await pool.query('SELECT COUNT(*)::int AS count FROM rifna_orders');
   if (result.rows[0].count === 0) {
     const client = await pool.connect();
@@ -175,8 +181,19 @@ app.get('/health', async (_req, res) => {
   }
 });
 
+function maskPhone(phone) {
+  const value = String(phone || '');
+  if (value.length <= 5) return value;
+  return value.slice(0, 2) + '•••••' + value.slice(-3);
+}
+
+function publicOrder(order) {
+  // Keep the full number in PostgreSQL for server-side WhatsApp delivery only.
+  return { ...order, phone: maskPhone(order.phone) };
+}
+
 app.get('/api/orders', async (_req, res) => {
-  try { res.json({ orders: await readOrders() }); }
+  try { res.json({ orders: (await readOrders()).map(publicOrder) }); }
   catch (e) { console.error(e); res.status(500).json({ error: 'تعذر تحميل الطلبات.' }); }
 });
 
@@ -195,7 +212,7 @@ app.post('/api/orders', async (req, res) => {
     const order = {
       id: `#RF-${nextId}`,
       name: cleanName,
-      phone: cleanPhone.length > 5 ? cleanPhone.slice(0, 2) + '•••••' + cleanPhone.slice(-3) : cleanPhone,
+      phone: cleanPhone,
       amount: numericAmount,
       status: 'pending',
       date: new Date().toLocaleDateString('en-GB'),
@@ -203,7 +220,7 @@ app.post('/api/orders', async (req, res) => {
     };
     orders.unshift(order);
     await saveOrders(orders);
-    res.status(201).json({ order });
+    res.status(201).json({ order: publicOrder(order) });
   } catch (e) { console.error(e); res.status(500).json({ error: 'تعذر حفظ الطلب.' }); }
 });
 
@@ -218,25 +235,89 @@ app.patch('/api/orders/:id/status', async (req, res) => {
     order.status = status;
     order.updatedAt = new Date().toISOString();
     await saveOrders(orders);
-    res.json({ order });
+    res.json({ order: publicOrder(order) });
   } catch (e) { console.error(e); res.status(500).json({ error: 'تعذر تحديث حالة الطلب.' }); }
 });
 
-// Shopify webhook scaffold. Do not register it until HTTPS and Shopify configuration are complete.
-app.post('/webhooks/shopify/orders-create', (req, res) => {
-  const secret = process.env.SHOPIFY_CLIENT_SECRET;
-  const hmacHeader = req.get('X-Shopify-Hmac-Sha256');
-  if (!secret || !hmacHeader || !Buffer.isBuffer(req.body)) {
-    return res.status(503).json({ error: 'Webhook verification is not configured yet.' });
+// Shopify orders/create webhook. Register this URL in Shopify only after the app version
+// has the required scopes and SHOPIFY_CLIENT_SECRET is configured in Hostless.
+app.post('/webhooks/shopify/orders-create', async (req, res) => {
+  try {
+    const secret = process.env.SHOPIFY_CLIENT_SECRET;
+    const hmacHeader = req.get('X-Shopify-Hmac-Sha256');
+    if (!secret || !hmacHeader || !Buffer.isBuffer(req.body)) {
+      return res.status(503).json({ error: 'Webhook verification is not configured yet.' });
+    }
+    const digest = crypto.createHmac('sha256', secret).update(req.body).digest('base64');
+    const a = Buffer.from(digest);
+    const b = Buffer.from(hmacHeader);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return res.status(401).json({ error: 'Invalid Shopify webhook signature.' });
+    }
+
+    const payload = JSON.parse(req.body.toString('utf8'));
+    if (!payload || payload.id == null) {
+      return res.status(400).json({ error: 'Shopify order payload is missing its ID.' });
+    }
+
+    const shopifyOrderId = String(payload.id);
+    const client = USE_POSTGRES ? await pool.connect() : null;
+    try {
+      if (USE_POSTGRES) {
+        const existing = await client.query(
+          "SELECT id FROM rifna_orders WHERE order_data->>'shopifyOrderId' = $1 LIMIT 1",
+          [shopifyOrderId]
+        );
+        if (existing.rowCount) return res.status(200).json({ received: true, duplicate: true });
+      }
+
+      const customer = payload.customer || {};
+      const shipping = payload.shipping_address || {};
+      const billing = payload.billing_address || {};
+      const customerName = [
+        customer.first_name || shipping.first_name || billing.first_name,
+        customer.last_name || shipping.last_name || billing.last_name
+      ].filter(Boolean).join(' ').trim() || payload.name || 'زبون Shopify';
+      const phone = String(payload.phone || customer.phone || shipping.phone || billing.phone || '').trim();
+      const amount = Number(payload.current_total_price ?? payload.total_price ?? 0);
+      const orderNumber = payload.name || (payload.order_number != null ? `#${payload.order_number}` : `#${shopifyOrderId}`);
+      const parsedCreated = payload.created_at ? new Date(payload.created_at) : new Date();
+      const created = Number.isNaN(parsedCreated.getTime()) ? new Date() : parsedCreated;
+      const order = {
+        id: String(orderNumber).startsWith('#') ? String(orderNumber) : `#${orderNumber}`,
+        shopifyOrderId,
+        name: customerName,
+        phone,
+        amount: Number.isFinite(amount) ? amount : 0,
+        status: payload.cancelled_at ? 'cancelled' : 'pending',
+        date: created.toLocaleDateString('en-GB'),
+        source: 'shopify',
+        createdAt: created.toISOString()
+      };
+
+      if (USE_POSTGRES) {
+        const positionResult = await client.query('SELECT COALESCE(MAX(position), -1) + 1 AS next_position FROM rifna_orders');
+        await client.query(
+          'INSERT INTO rifna_orders (id, order_data, position) VALUES ($1, $2::jsonb, $3) ON CONFLICT DO NOTHING',
+          [order.id, JSON.stringify(order), positionResult.rows[0].next_position]
+        );
+      } else {
+        const orders = await readOrders();
+        if (orders.some(o => String(o.shopifyOrderId || '') === shopifyOrderId)) {
+          return res.status(200).json({ received: true, duplicate: true });
+        }
+        orders.unshift(order);
+        await saveOrders(orders);
+      }
+      console.log(`Shopify order imported: ${order.id}`);
+      return res.status(200).json({ received: true, imported: true });
+    } finally {
+      if (client) client.release();
+    }
+  } catch (error) {
+    console.error('Shopify webhook import error:', error);
+    return res.status(500).json({ error: 'Could not import Shopify order.' });
   }
-  const digest = crypto.createHmac('sha256', secret).update(req.body).digest('base64');
-  const a = Buffer.from(digest);
-  const b = Buffer.from(hmacHeader);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-    return res.status(401).json({ error: 'Invalid Shopify webhook signature.' });
-  }
-  console.log('Verified orders/create webhook received. Order import is not enabled yet.');
-  return res.status(200).json({ received: true, next: 'Shopify import and WhatsApp integration not connected yet' });
 });
 
 app.get('/webhooks/whatsapp', (req, res) => {
