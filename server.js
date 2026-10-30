@@ -243,7 +243,7 @@ app.patch('/api/orders/:id/status', async (req, res) => {
 // has the required scopes and SHOPIFY_CLIENT_SECRET is configured in Hostless.
 app.post('/webhooks/shopify/orders-create', async (req, res) => {
   try {
-    const secret = process.env.SHOPIFY_CLIENT_SECRET;
+    const secret = process.env.SHOPIFY_WEBHOOK_SECRET;
     const hmacHeader = req.get('X-Shopify-Hmac-Sha256');
     if (!secret || !hmacHeader || !Buffer.isBuffer(req.body)) {
       return res.status(503).json({ error: 'Webhook verification is not configured yet.' });
