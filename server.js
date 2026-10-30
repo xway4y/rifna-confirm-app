@@ -11,6 +11,7 @@ const DATA_DIR = path.join(__dirname, 'data');
 const ORDERS_FILE = path.join(DATA_DIR, 'orders.json');
 const USE_POSTGRES = Boolean(process.env.DATABASE_URL);
 const VALID_STATUSES = new Set(['pending', 'confirmed', 'cancelled', 'delivered']);
+const SHOPIFY_API_VERSION = process.env.SHOPIFY_API_VERSION || '2026-10';
 let writeQueue = Promise.resolve();
 const pool = USE_POSTGRES
   ? new Pool({
@@ -37,6 +38,7 @@ app.use((req, res, next) => {
   if (
     req.path === '/health' ||
     req.path === '/webhooks/shopify/orders-create' ||
+    req.path === '/auth/shopify/callback' ||
     req.path === '/webhooks/whatsapp'
   ) return next();
 
@@ -91,6 +93,14 @@ async function initializeStorage() {
     await ensureDataFile();
     return;
   }
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS shopify_installations (
+      shop_domain TEXT PRIMARY KEY,
+      encrypted_access_token TEXT NOT NULL,
+      scopes TEXT NOT NULL DEFAULT '',
+      installed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
   await pool.query(`
     CREATE TABLE IF NOT EXISTS rifna_orders (
       id TEXT PRIMARY KEY,
@@ -173,7 +183,7 @@ app.get('/health', async (_req, res) => {
       service: 'RIFNA Confirm',
       mode: USE_POSTGRES ? 'postgresql' : 'local-json',
       database: USE_POSTGRES ? 'connected' : 'not configured',
-      integrations: 'Shopify and WhatsApp not connected yet'
+      integrations: USE_POSTGRES ? 'Shopify connection available via /auth/shopify; WhatsApp not connected yet' : 'PostgreSQL required for Shopify connection'
     });
   } catch (error) {
     console.error('Health check database error:', error.message);
@@ -224,17 +234,134 @@ app.post('/api/orders', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: 'تعذر حفظ الطلب.' }); }
 });
 
+function getShopifyConfig() {
+  const apiKey = String(process.env.SHOPIFY_API_KEY || '').trim();
+  const apiSecret = String(process.env.SHOPIFY_API_SECRET || '').trim();
+  const appUrl = String(process.env.APP_URL || '').trim().replace(/\/$/, '');
+  const defaultShop = String(process.env.SHOPIFY_STORE_DOMAIN || '').trim()
+    .replace(/^https?:\/\//i, '').replace(/\/$/, '').toLowerCase();
+  return { apiKey, apiSecret, appUrl, defaultShop };
+}
+
+function validShopDomain(shop) {
+  return typeof shop === 'string' && /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/i.test(shop);
+}
+
+function encryptShopifyToken(token) {
+  const { apiSecret } = getShopifyConfig();
+  if (!apiSecret) throw new Error('SHOPIFY_API_SECRET is not configured.');
+  const key = crypto.createHash('sha256').update(apiSecret).digest();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(token, 'utf8'), cipher.final()]);
+  return [iv.toString('base64'), cipher.getAuthTag().toString('base64'), encrypted.toString('base64')].join('.');
+}
+
+function decryptShopifyToken(value) {
+  const { apiSecret } = getShopifyConfig();
+  if (!apiSecret) throw new Error('SHOPIFY_API_SECRET is not configured.');
+  const [ivPart, tagPart, dataPart] = String(value || '').split('.');
+  if (!ivPart || !tagPart || !dataPart) throw new Error('Stored Shopify token has an invalid format.');
+  const key = crypto.createHash('sha256').update(apiSecret).digest();
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivPart, 'base64'));
+  decipher.setAuthTag(Buffer.from(tagPart, 'base64'));
+  return Buffer.concat([decipher.update(Buffer.from(dataPart, 'base64')), decipher.final()]).toString('utf8');
+}
+
+function createOAuthState(shop) {
+  const { apiSecret } = getShopifyConfig();
+  const payload = Buffer.from(JSON.stringify({ shop, issuedAt: Date.now(), nonce: crypto.randomBytes(16).toString('hex') })).toString('base64url');
+  const signature = crypto.createHmac('sha256', apiSecret).update(payload).digest('base64url');
+  return `${payload}.${signature}`;
+}
+
+function verifyOAuthState(state, shop) {
+  const { apiSecret } = getShopifyConfig();
+  const [payload, signature] = String(state || '').split('.');
+  if (!payload || !signature || !apiSecret) return false;
+  const expected = crypto.createHmac('sha256', apiSecret).update(payload).digest('base64url');
+  if (!safeCompare(signature, expected)) return false;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    return data.shop === shop && Number.isFinite(data.issuedAt) && Date.now() - data.issuedAt < 10 * 60 * 1000 && Date.now() >= data.issuedAt;
+  } catch { return false; }
+}
+
+function verifyShopifyQueryHmac(query) {
+  const { apiSecret } = getShopifyConfig();
+  if (!apiSecret || !query.hmac) return false;
+  const message = Object.keys(query).filter(key => key !== 'hmac' && key !== 'signature')
+    .sort().map(key => `${key}=${Array.isArray(query[key]) ? query[key].join(',') : query[key]}`).join('&');
+  const digest = crypto.createHmac('sha256', apiSecret).update(message).digest('hex');
+  return safeCompare(digest, String(query.hmac));
+}
+
+app.get('/auth/shopify', (req, res) => {
+  const { apiKey, apiSecret, appUrl, defaultShop } = getShopifyConfig();
+  const shop = String(req.query.shop || defaultShop || '').trim().toLowerCase();
+  if (!apiKey || !apiSecret || !appUrl) return res.status(503).send('Shopify OAuth is not configured. Set SHOPIFY_API_KEY, SHOPIFY_API_SECRET and APP_URL in Hostless.');
+  if (!validShopDomain(shop)) return res.status(400).send('Invalid shop domain. Use your-store.myshopify.com');
+  const scopes = String(process.env.SHOPIFY_SCOPES || 'read_orders,write_orders').replace(/\s/g, '');
+  const redirectUri = `${appUrl}/auth/shopify/callback`;
+  const state = createOAuthState(shop);
+  const authorizeUrl = new URL(`https://${shop}/admin/oauth/authorize`);
+  authorizeUrl.searchParams.set('client_id', apiKey);
+  authorizeUrl.searchParams.set('scope', scopes);
+  authorizeUrl.searchParams.set('redirect_uri', redirectUri);
+  authorizeUrl.searchParams.set('state', state);
+  res.redirect(authorizeUrl.toString());
+});
+
+app.get('/auth/shopify/callback', async (req, res) => {
+  try {
+    const { apiKey, apiSecret, appUrl } = getShopifyConfig();
+    const shop = String(req.query.shop || '').toLowerCase();
+    const code = String(req.query.code || '');
+    if (!apiKey || !apiSecret || !appUrl || !validShopDomain(shop) || !code) return res.status(400).send('Missing or invalid Shopify OAuth parameters.');
+    if (!verifyShopifyQueryHmac(req.query)) return res.status(401).send('Shopify callback signature is invalid.');
+    if (!verifyOAuthState(req.query.state, shop)) return res.status(401).send('Shopify OAuth state is invalid or expired. Please connect again.');
+    if (!USE_POSTGRES) return res.status(503).send('PostgreSQL is required to store the Shopify access token securely.');
+
+    const tokenResponse = await fetch(`https://${shop}/admin/oauth/access_token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_id: apiKey, client_secret: apiSecret, code })
+    });
+    const tokenData = await tokenResponse.json().catch(() => ({}));
+    if (!tokenResponse.ok || !tokenData.access_token) {
+      console.error('Shopify OAuth token exchange failed:', tokenData.error || tokenResponse.status);
+      return res.status(502).send('Shopify could not issue an access token. Check app configuration and try again.');
+    }
+    await pool.query(
+      `INSERT INTO shopify_installations (shop_domain, encrypted_access_token, scopes, installed_at)
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (shop_domain) DO UPDATE SET encrypted_access_token = EXCLUDED.encrypted_access_token, scopes = EXCLUDED.scopes, installed_at = NOW()`,
+      [shop, encryptShopifyToken(tokenData.access_token), String(tokenData.scope || '')]
+    );
+    res.status(200).send('<!doctype html><html lang="en"><meta charset="utf-8"><title>RIFNA Confirm connected</title><body style="font-family:Arial;padding:40px"><h2>RIFNA Confirm connected to Shopify</h2><p>You can close this tab and return to your dashboard.</p></body></html>');
+  } catch (error) {
+    console.error('Shopify OAuth callback error:', error);
+    res.status(500).send('Could not complete Shopify connection. Please check Hostless logs.');
+  }
+});
+
+async function getShopifyInstallation() {
+  if (!USE_POSTGRES) return null;
+  const configuredShop = getShopifyConfig().defaultShop;
+  const result = configuredShop
+    ? await pool.query('SELECT shop_domain, encrypted_access_token FROM shopify_installations WHERE shop_domain = $1 LIMIT 1', [configuredShop])
+    : await pool.query('SELECT shop_domain, encrypted_access_token FROM shopify_installations ORDER BY installed_at DESC LIMIT 1');
+  if (!result.rowCount) return null;
+  return { shopDomain: result.rows[0].shop_domain, accessToken: decryptShopifyToken(result.rows[0].encrypted_access_token) };
+}
+
 async function syncShopifyOrderTag(order, status) {
   // Manual/demo orders have no Shopify record to update.
   if (order.source !== 'shopify' || !order.shopifyOrderId) return { skipped: true };
 
-  const shopDomain = String(process.env.SHOPIFY_STORE_DOMAIN || '').trim()
-    .replace(/^https?:\/\//i, '')
-    .replace(/\/$/, '');
-  const accessToken = process.env.SHOPIFY_ADMIN_ACCESS_TOKEN;
-  if (!shopDomain || !accessToken) {
-    throw new Error('Shopify sync is not configured: set SHOPIFY_STORE_DOMAIN and SHOPIFY_ADMIN_ACCESS_TOKEN.');
-  }
+  const installation = await getShopifyInstallation();
+  if (!installation) throw new Error('Shopify is not connected. Open /auth/shopify to connect the store.');
+  const { shopDomain, accessToken } = installation;
 
   const tag = status === 'confirmed'
     ? 'RIFNA_CONFIRMED'
@@ -243,7 +370,7 @@ async function syncShopifyOrderTag(order, status) {
       : null;
   if (!tag) return { skipped: true };
 
-  const endpoint = `https://${shopDomain}/admin/api/2026-10/graphql.json`;
+  const endpoint = `https://${shopDomain}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`;
   const mutation = `
     mutation AddOrderTag($id: ID!, $tags: [String!]!) {
       tagsAdd(id: $id, tags: $tags) {
@@ -301,7 +428,7 @@ app.patch('/api/orders/:id/status', async (req, res) => {
 // has the required scopes and SHOPIFY_CLIENT_SECRET is configured in Hostless.
 app.post('/webhooks/shopify/orders-create', async (req, res) => {
   try {
-    const secret = process.env.SHOPIFY_WEBHOOK_SECRET;
+    const secret = process.env.SHOPIFY_WEBHOOK_SECRET || process.env.SHOPIFY_API_SECRET;
     const hmacHeader = req.get('X-Shopify-Hmac-Sha256');
     if (!secret || !hmacHeader || !Buffer.isBuffer(req.body)) {
       return res.status(503).json({ error: 'Webhook verification is not configured yet.' });
