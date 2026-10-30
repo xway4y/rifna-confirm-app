@@ -224,6 +224,58 @@ app.post('/api/orders', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: 'تعذر حفظ الطلب.' }); }
 });
 
+async function syncShopifyOrderTag(order, status) {
+  // Manual/demo orders have no Shopify record to update.
+  if (order.source !== 'shopify' || !order.shopifyOrderId) return { skipped: true };
+
+  const shopDomain = String(process.env.SHOPIFY_STORE_DOMAIN || '').trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/$/, '');
+  const accessToken = process.env.SHOPIFY_ADMIN_ACCESS_TOKEN;
+  if (!shopDomain || !accessToken) {
+    throw new Error('Shopify sync is not configured: set SHOPIFY_STORE_DOMAIN and SHOPIFY_ADMIN_ACCESS_TOKEN.');
+  }
+
+  const tag = status === 'confirmed'
+    ? 'RIFNA_CONFIRMED'
+    : status === 'cancelled'
+      ? 'RIFNA_CANCELLED'
+      : null;
+  if (!tag) return { skipped: true };
+
+  const endpoint = `https://${shopDomain}/admin/api/2026-10/graphql.json`;
+  const mutation = `
+    mutation AddOrderTag($id: ID!, $tags: [String!]!) {
+      tagsAdd(id: $id, tags: $tags) {
+        node { id }
+        userErrors { field message }
+      }
+    }
+  `;
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Shopify-Access-Token': accessToken
+    },
+    body: JSON.stringify({
+      query: mutation,
+      variables: {
+        id: `gid://shopify/Order/${order.shopifyOrderId}`,
+        tags: [tag]
+      }
+    })
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok || result.errors?.length || result.data?.tagsAdd?.userErrors?.length) {
+    const details = result.data?.tagsAdd?.userErrors?.map(e => e.message).join('; ')
+      || result.errors?.map(e => e.message).join('; ')
+      || `HTTP ${response.status}`;
+    throw new Error(`Shopify tag update failed: ${details}`);
+  }
+  return { synced: true, tag };
+}
+
 app.patch('/api/orders/:id/status', async (req, res) => {
   try {
     const id = decodeURIComponent(req.params.id);
@@ -232,11 +284,17 @@ app.patch('/api/orders/:id/status', async (req, res) => {
     const orders = await readOrders();
     const order = orders.find(o => o.id === id);
     if (!order) return res.status(404).json({ error: 'لم يتم العثور على الطلب.' });
+
+    // Update Shopify first. If that fails, keep the local status unchanged.
+    const shopifySync = await syncShopifyOrderTag(order, status);
     order.status = status;
     order.updatedAt = new Date().toISOString();
     await saveOrders(orders);
-    res.json({ order: publicOrder(order) });
-  } catch (e) { console.error(e); res.status(500).json({ error: 'تعذر تحديث حالة الطلب.' }); }
+    res.json({ order: publicOrder(order), shopifySync });
+  } catch (e) {
+    console.error('Order status update error:', e);
+    res.status(502).json({ error: 'تعذر تحديث الحالة في Shopify. لم يتم حفظ التغيير. تحقق من إعدادات Shopify وصلاحيات التطبيق.' });
+  }
 });
 
 // Shopify orders/create webhook. Register this URL in Shopify only after the app version
