@@ -226,12 +226,34 @@ app.post('/api/orders', async (req, res) => {
       amount: numericAmount,
       status: 'pending',
       date: new Date().toLocaleDateString('en-GB'),
+      createdAt: new Date().toISOString(),
       source: 'manual'
     };
     orders.unshift(order);
     await saveOrders(orders);
     res.status(201).json({ order: publicOrder(order) });
   } catch (e) { console.error(e); res.status(500).json({ error: 'تعذر حفظ الطلب.' }); }
+});
+
+// Delete one order from RIFNA dashboard storage only. This route never calls Shopify.
+app.delete('/api/orders/:id', async (req, res) => {
+  try {
+    const id = decodeURIComponent(req.params.id);
+    if (!id) return res.status(400).json({ error: 'رقم الطلب غير صالح.' });
+    if (USE_POSTGRES) {
+      const result = await pool.query('DELETE FROM rifna_orders WHERE id = $1 RETURNING id', [id]);
+      if (!result.rowCount) return res.status(404).json({ error: 'لم يتم العثور على الطلب.' });
+    } else {
+      const orders = await readOrders();
+      const remaining = orders.filter(order => order.id !== id);
+      if (remaining.length === orders.length) return res.status(404).json({ error: 'لم يتم العثور على الطلب.' });
+      await saveOrders(remaining);
+    }
+    return res.json({ deleted: true, id, scope: 'dashboard_only' });
+  } catch (error) {
+    console.error('Dashboard-only order delete error:', error);
+    return res.status(500).json({ error: 'تعذر حذف الطلب من لوحة RIFNA.' });
+  }
 });
 
 function getShopifyConfig() {

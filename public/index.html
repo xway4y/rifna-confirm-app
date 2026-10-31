@@ -30,6 +30,13 @@ body.dark .kanban-col{background:#17221b}body.dark .kanban-col.drag-over{backgro
 body.dark .order-card{background:#202d24;color:#e8f0ea;border-color:#34463a}
 body.dark .order-card-meta{color:#b0beb4}body.dark .order-card select{background:#17221b;color:#e8f0ea;border-color:#405346}
 body.dark .kanban-count{background:#26362b;color:#e8f0ea}
+.order-card-top-actions{display:flex;align-items:center;gap:8px}
+.delete-order-btn{width:25px;height:25px;border:1px solid #edc7ca;border-radius:7px;background:#fff5f5;color:#a31620;font-size:18px;line-height:1;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;padding:0}
+.delete-order-btn:hover{background:#a31620;color:#fff;border-color:#a31620}
+.delete-order-btn:disabled{opacity:.5;cursor:wait}
+.delete-warning{font-size:13px;line-height:1.9;color:var(--muted)}
+body.dark .delete-order-btn{background:#382124;color:#ffb8bd;border-color:#704047}
+body.dark .delete-order-btn:hover{background:#a31620;color:#fff}
 @media(max-width:700px){.kanban{grid-template-columns:repeat(6,minmax(245px,82vw))}.kanban-col{min-height:280px}}
 </style></head>
 <body>
@@ -40,7 +47,7 @@ body.dark .kanban-count{background:#26362b;color:#e8f0ea}
 <div class="notice"><strong>تنبيه:</strong> يمكن متابعة مراحل الشحن والتوصيل هنا. تغيير المرحلة لا يغيّر حالة الدفع أو التنفيذ في Shopify.</div>
 <section id="ordersView">
 <div class="stats"><div class="stat"><div class="stat-label"><span class="dot"></span>إجمالي الطلبات</div><div class="stat-num" id="totalStat">4</div><div class="stat-foot">جميع الطلبات المسجلة</div></div><div class="stat"><div class="stat-label"><span class="dot orange"></span>في انتظار التأكيد</div><div class="stat-num" id="pendingStat">2</div><div class="stat-foot">تحتاج إلى رد الزبون</div></div><div class="stat"><div class="stat-label"><span class="dot"></span>طلبات مؤكدة</div><div class="stat-num" id="confirmedStat">1</div><div class="stat-foot">جاهزة للمعالجة</div></div><div class="stat"><div class="stat-label"><span class="dot red"></span>طلبات ملغاة</div><div class="stat-num" id="cancelledStat">1</div><div class="stat-foot">ألغيت من طرف الزبون</div></div></div>
-<div class="panel"><div class="panel-head"><h2>لوحة متابعة الطلبات</h2><div class="filters"><input id="search" placeholder="ابحث بالاسم أو رقم الطلب"><select id="statusFilter"><option value="all">جميع الحالات</option><option value="pending">في انتظار التأكيد</option><option value="confirmed">مؤكد</option><option value="shipped">تم الشحن</option><option value="out_for_delivery">خارج للتوصيل</option><option value="delivered">تم التسليم</option><option value="returned">مرتجع / ملغى</option></select></div></div>
+<div class="panel"><div class="panel-head"><h2>لوحة متابعة الطلبات</h2><div class="filters"><input id="search" placeholder="ابحث بالاسم أو رقم الطلب"><select id="dateFilter" aria-label="تصفية حسب الفترة"><option value="all">كل الطلبات</option><option value="1">آخر 24 ساعة</option><option value="2">آخر 48 ساعة</option><option value="3">آخر 3 أيام</option><option value="7">آخر 7 أيام</option><option value="30">آخر 30 يوماً</option></select><select id="statusFilter"><option value="all">جميع الحالات</option><option value="pending">في انتظار التأكيد</option><option value="confirmed">مؤكد</option><option value="shipped">تم الشحن</option><option value="out_for_delivery">خارج للتوصيل</option><option value="delivered">تم التسليم</option><option value="returned">مرتجع / ملغى</option></select></div></div>
 <div class="kanban" id="kanbanBoard">
 <section class="kanban-col col-pending" data-status="pending"><div class="kanban-col-head">🟠 في انتظار التأكيد <span class="kanban-count" id="count-pending">0</span></div><div class="kanban-cards" id="cards-pending"></div></section>
 <section class="kanban-col col-confirmed" data-status="confirmed"><div class="kanban-col-head">🟢 طلبات مؤكدة <span class="kanban-count" id="count-confirmed">0</span></div><div class="kanban-cards" id="cards-confirmed"></div></section>
@@ -55,8 +62,10 @@ body.dark .kanban-count{background:#26362b;color:#e8f0ea}
 </main></div>
 <div class="toast" id="toast" role="status"></div>
 <div class="modal-back" id="modalBack"><div class="modal"><h2>إضافة طلب تجريبي</h2><p class="sub">أدخل بيانات افتراضية لاختبار لوحة التحكم فقط.</p><label>اسم الزبون</label><input id="newName" placeholder="مثال: أمينة محمد"><label>رقم الهاتف</label><input id="newPhone" placeholder="06XXXXXXXX" inputmode="tel"><label>المبلغ (درهم)</label><input id="newAmount" type="number" min="1" placeholder="199"><div class="modal-actions"><button class="btn primary" id="saveOrder">إضافة الطلب</button><button class="btn" id="closeModal">إلغاء</button></div></div></div>
+<div class="modal-back" id="deleteModalBack" role="dialog" aria-modal="true" aria-labelledby="deleteModalTitle"><div class="modal"><h2 id="deleteModalTitle">تأكيد حذف الطلب</h2><p class="delete-warning" id="deleteModalText">هل تريد حذف هذا الطلب من لوحة RIFNA فقط؟</p><div class="modal-actions"><button class="btn" id="cancelDelete">تراجع</button><button class="btn" id="confirmDelete" style="background:#a31620;color:white;border-color:#a31620">حذف من اللوحة</button></div></div></div>
 <script>
 let orders=[];
+let pendingDeleteId=null;
 const labels={pending:'في انتظار التأكيد',confirmed:'مؤكد',shipped:'تم الشحن',out_for_delivery:'خارج للتوصيل',delivered:'تم التسليم',returned:'مرتجع',cancelled:'ملغى'};
 const boardStatuses=['pending','confirmed','shipped','out_for_delivery','delivered','returned'];
 const toastEl=document.getElementById('toast');
@@ -65,7 +74,18 @@ async function api(url,options={}){const response=await fetch(url,{headers:{'Con
 async function loadOrders(){try{const data=await api('/api/orders');orders=data.orders||[];render()}catch(e){toast(e.message)}}
 function render(){
  const q=document.getElementById('search').value.trim().toLowerCase(),f=document.getElementById('statusFilter').value;
- const filtered=orders.filter(o=>(f==='all'||(f==='returned'?(o.status==='returned'||o.status==='cancelled'):o.status===f))&&(`${o.id} ${o.name} ${o.phone}`.toLowerCase().includes(q)));
+ const days=document.getElementById('dateFilter').value;
+ const cutoff=days==='all'?null:Date.now()-Number(days)*24*60*60*1000;
+ const filtered=orders.filter(o=>{
+  const rawDate=o.createdAt||o.date||'';
+  let timestamp=rawDate?Date.parse(rawDate):NaN;
+  if(!Number.isFinite(timestamp)&&/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(String(rawDate))){
+   const [day,month,year]=String(rawDate).split('/').map(Number);
+   timestamp=new Date(year,month-1,day,12,0,0).getTime();
+  }
+  const inDateRange=cutoff===null||(Number.isFinite(timestamp)&&timestamp>=cutoff);
+  return inDateRange&&(f==='all'||(f==='returned'?(o.status==='returned'||o.status==='cancelled'):o.status===f))&&(`${o.id} ${o.name} ${o.phone}`.toLowerCase().includes(q));
+ });
  boardStatuses.forEach(status=>{
   const list=document.getElementById('cards-'+status);list.innerHTML='';
   const items=filtered.filter(o=>status==='returned'?(o.status==='returned'||o.status==='cancelled'):o.status===status);
@@ -74,10 +94,11 @@ function render(){
   items.forEach(o=>{
    const card=document.createElement('article');card.className='order-card';card.draggable=true;card.dataset.id=o.id;
    const options=boardStatuses.map(s=>`<option value="${s}" ${((status==='returned'&&(o.status==='returned'||o.status==='cancelled'))?s==='returned':o.status===s)?'selected':''}>${labels[s]}</option>`).join('');
-   card.innerHTML=`<div class="order-card-top"><strong>${escapeHtml(o.id)}</strong><span class="order-card-amount">${Number(o.amount).toLocaleString('en-US')} DH</span></div><div class="order-card-name">${escapeHtml(o.name)}</div><div class="order-card-meta">${escapeHtml(o.phone)}<br>${o.source==='shopify'?'طلب Shopify':'طلب RIFNA'} · ${escapeHtml(o.date||'')}</div><select aria-label="تغيير حالة الطلب">${options}</select>`;
+   card.innerHTML=`<div class="order-card-top"><div class="order-card-top-actions"><button type="button" class="delete-order-btn" title="حذف من لوحة RIFNA فقط" aria-label="حذف الطلب ${escapeHtml(o.id)}">×</button><strong>${escapeHtml(o.id)}</strong></div><span class="order-card-amount">${Number(o.amount).toLocaleString('en-US')} DH</span></div><div class="order-card-name">${escapeHtml(o.name)}</div><div class="order-card-meta">${escapeHtml(o.phone)}<br>${o.source==='shopify'?'طلب Shopify':'طلب RIFNA'} · ${escapeHtml(o.date||'')}</div><select aria-label="تغيير حالة الطلب">${options}</select>`;
    card.addEventListener('dragstart',e=>{e.dataTransfer.setData('text/plain',o.id);card.classList.add('dragging')});
    card.addEventListener('dragend',()=>card.classList.remove('dragging'));
    card.querySelector('select').addEventListener('change',e=>changeStatus(o,e.target.value,e.target));
+   card.querySelector('.delete-order-btn').addEventListener('click',e=>{e.stopPropagation();openDeleteModal(o)});
    list.appendChild(card);
   });
  });
@@ -101,7 +122,27 @@ document.querySelectorAll('.kanban-col').forEach(col=>{
  col.addEventListener('drop',e=>{e.preventDefault();col.classList.remove('drag-over');const id=e.dataTransfer.getData('text/plain');const order=orders.find(o=>o.id===id);if(order)changeStatus(order,col.dataset.status)});
 });
 function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-document.getElementById('search').addEventListener('input',render);document.getElementById('statusFilter').addEventListener('change',render);
+document.getElementById('search').addEventListener('input',render);document.getElementById('statusFilter').addEventListener('change',render);document.getElementById('dateFilter').addEventListener('change',render);
+const deleteModal=document.getElementById('deleteModalBack');
+function openDeleteModal(order){
+ pendingDeleteId=order.id;
+ document.getElementById('deleteModalText').textContent=`هل تريد حذف الطلب ${order.id} من لوحة RIFNA فقط؟ لن يتم حذف الطلب من Shopify.`;
+ deleteModal.classList.add('show');
+}
+function closeDeleteModal(){deleteModal.classList.remove('show');pendingDeleteId=null}
+document.getElementById('cancelDelete').addEventListener('click',closeDeleteModal);
+deleteModal.addEventListener('click',e=>{if(e.target===deleteModal)closeDeleteModal()});
+document.getElementById('confirmDelete').addEventListener('click',async()=>{
+ if(!pendingDeleteId)return;
+ const id=pendingDeleteId,button=document.getElementById('confirmDelete');
+ button.disabled=true;
+ try{
+  await api(`/api/orders/${encodeURIComponent(id)}`,{method:'DELETE'});
+  orders=orders.filter(o=>o.id!==id);
+  closeDeleteModal();render();toast(`تم حذف ${id} من لوحة RIFNA فقط. بقي الطلب في Shopify.`);
+ }catch(error){toast(error.message)}
+ finally{button.disabled=false}
+});
 document.querySelectorAll('.nav button').forEach(b=>b.addEventListener('click',()=>{document.querySelectorAll('.nav button').forEach(x=>x.classList.remove('active'));b.classList.add('active');let v=b.dataset.view;['orders','reports','settings'].forEach(x=>document.getElementById(x+'View').hidden=x!==v);document.getElementById('pageTitle').textContent={orders:'لوحة تأكيد الطلبات',reports:'التقارير والإحصائيات',settings:'إعدادات الخدمة'}[v];document.getElementById('pageSub').textContent={orders:'تتبع الطلبات وحالة التأكيد في مكان واحد.',reports:'مؤشرات الأداء — بيانات محلية حالياً.',settings:'إعدادات الربط الأساسية لخدمة RIFNA Confirm.'}[v];document.getElementById('addBtn').style.display=v==='orders'?'':'none';document.getElementById('exportBtn').style.display=v==='orders'?'':'none'}));
 const modal=document.getElementById('modalBack');document.getElementById('addBtn').onclick=()=>modal.classList.add('show');document.getElementById('closeModal').onclick=()=>modal.classList.remove('show');modal.addEventListener('click',e=>{if(e.target===modal)modal.classList.remove('show')});document.getElementById('saveOrder').onclick=async()=>{let name=document.getElementById('newName').value.trim(),phone=document.getElementById('newPhone').value.trim(),amount=Number(document.getElementById('newAmount').value);if(!name||!phone||amount<=0){toast('يرجى إدخال الاسم والهاتف ومبلغ صحيح.');return}const button=document.getElementById('saveOrder');button.disabled=true;try{const data=await api('/api/orders',{method:'POST',body:JSON.stringify({name,phone,amount})});orders.unshift(data.order);modal.classList.remove('show');document.getElementById('newName').value='';document.getElementById('newPhone').value='';document.getElementById('newAmount').value='';render();toast('تم حفظ الطلب بنجاح.')}catch(e){toast(e.message)}finally{button.disabled=false}};
 // Dark mode: persist the user's choice and update the toggle label.
