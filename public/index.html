@@ -38,6 +38,76 @@ body.dark .kanban-count{background:#26362b;color:#e8f0ea}
 body.dark .delete-order-btn{background:#382124;color:#ffb8bd;border-color:#704047}
 body.dark .delete-order-btn:hover{background:#a31620;color:#fff}
 @media(max-width:700px){.kanban{grid-template-columns:repeat(6,minmax(245px,82vw))}.kanban-col{min-height:280px}}
+
+/* Responsive layout: prevent controls and board columns from being clipped. */
+html,body{width:100%;min-width:0;overflow-x:hidden}
+.app{width:100%;min-width:0;grid-template-columns:250px minmax(0,1fr)}
+.main{min-width:0;max-width:none;width:100%;margin:0;padding:clamp(14px,2vw,28px)}
+.top{min-width:0;flex-wrap:wrap}
+.top>div:first-child{min-width:220px;flex:1 1 280px}
+.top-actions{min-width:0;max-width:100%;flex:0 1 auto;flex-wrap:wrap}
+.top-actions .btn{white-space:normal;max-width:100%}
+.stats{grid-template-columns:repeat(4,minmax(0,1fr))}
+.panel{min-width:0;overflow:hidden}
+.panel-head{min-width:0;flex-wrap:wrap}
+.panel-head h2{flex:0 0 auto}
+.filters{min-width:0;flex:1 1 520px}
+.filters input,.filters select{min-width:0;flex:1 1 150px;max-width:100%}
+.kanban{width:100%;min-width:0;grid-template-columns:repeat(6,minmax(0,1fr));overflow:visible;gap:9px}
+.kanban-col{min-width:0;padding:8px}
+.kanban-col-head{font-size:clamp(10px,0.85vw,13px);gap:4px;flex-wrap:wrap}
+.order-card{min-width:0;padding:9px}
+.order-card-top{flex-wrap:wrap}
+.order-card-amount{font-size:12px}
+.order-card-name{overflow-wrap:anywhere}
+.order-card-meta{overflow-wrap:anywhere}
+.order-card select{min-width:0;max-width:100%}
+.footer{flex-wrap:wrap}
+@media(max-width:1350px){
+  .app{grid-template-columns:220px minmax(0,1fr)}
+  .kanban{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .kanban-col-head{font-size:12px}
+}
+@media(max-width:950px){
+  .app{grid-template-columns:minmax(0,1fr)}
+  .sidebar{min-width:0}
+  .main{padding:16px}
+  .top-actions{flex:1 1 100%;width:100%}
+  .top-actions .btn{flex:1 1 auto}
+  .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .kanban{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(max-width:600px){
+  .main{padding:12px}
+  .top{gap:12px;margin-bottom:16px}
+  .top h1{font-size:21px}
+  .top-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .top-actions .btn{width:100%;min-width:0;padding:9px 7px;font-size:12px}
+  #addBtn{grid-column:1/-1}
+  .stats{gap:8px}
+  .stat{padding:11px}
+  .stat-label{font-size:11px}
+  .stat-num{font-size:22px;margin:9px 0 5px}
+  .stat-foot{font-size:10px}
+  .panel{padding:10px}
+  .panel-head{gap:10px}
+  .panel-head h2{font-size:15px}
+  .filters{display:grid;grid-template-columns:1fr;gap:8px;width:100%}
+  .filters input,.filters select{width:100%;min-height:40px}
+  .kanban{grid-template-columns:minmax(0,1fr);gap:10px}
+  .kanban-col{min-height:0}
+  .kanban-cards{min-height:50px}
+  .kanban-col-head{font-size:13px}
+  .order-card{padding:12px}
+  .order-card-amount{font-size:14px}
+  .footer{font-size:11px}
+  .nav{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .nav button{min-width:0;padding:9px 5px;font-size:12px}
+  .modal{padding:18px}
+  .modal-actions{flex-wrap:wrap}
+  .modal-actions .btn{flex:1 1 auto}
+}
+
 </style></head>
 <body>
 <div class="app">
