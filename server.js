@@ -10,7 +10,7 @@ const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.join(__dirname, 'data');
 const ORDERS_FILE = path.join(DATA_DIR, 'orders.json');
 const USE_POSTGRES = Boolean(process.env.DATABASE_URL);
-const VALID_STATUSES = new Set(['pending', 'confirmed', 'cancelled', 'delivered']);
+const VALID_STATUSES = new Set(['pending', 'confirmed', 'shipped', 'out_for_delivery', 'delivered', 'returned', 'cancelled']);
 const SHOPIFY_API_VERSION = process.env.SHOPIFY_API_VERSION || '2026-10';
 let writeQueue = Promise.resolve();
 const pool = USE_POSTGRES
@@ -363,11 +363,15 @@ async function syncShopifyOrderTag(order, status) {
   if (!installation) throw new Error('Shopify is not connected. Open /auth/shopify to connect the store.');
   const { shopDomain, accessToken } = installation;
 
-  const tag = status === 'confirmed'
-    ? 'RIFNA_CONFIRMED'
-    : status === 'cancelled'
-      ? 'RIFNA_CANCELLED'
-      : null;
+  const statusTags = {
+    confirmed: 'RIFNA_CONFIRMED',
+    shipped: 'RIFNA_SHIPPED',
+    out_for_delivery: 'RIFNA_OUT_FOR_DELIVERY',
+    delivered: 'RIFNA_DELIVERED',
+    returned: 'RIFNA_RETURNED',
+    cancelled: 'RIFNA_CANCELLED'
+  };
+  const tag = statusTags[status] || null;
   if (!tag) return { skipped: true };
 
   const endpoint = `https://${shopDomain}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`;
