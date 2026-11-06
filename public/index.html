@@ -130,7 +130,7 @@ html,body{width:100%;min-width:0;overflow-x:hidden}
 <section class="kanban-col col-out_for_delivery" data-status="out_for_delivery"><div class="kanban-col-head">🚚 خارج للتوصيل <span class="kanban-count" id="count-out_for_delivery">0</span></div><div class="kanban-cards" id="cards-out_for_delivery"></div></section>
 <section class="kanban-col col-delivered" data-status="delivered"><div class="kanban-col-head">✅ تم التسليم <span class="kanban-count" id="count-delivered">0</span></div><div class="kanban-cards" id="cards-delivered"></div></section>
 <section class="kanban-col col-returned" data-status="returned"><div class="kanban-col-head">🔴 مرتجع / ملغى <span class="kanban-count" id="count-returned">0</span></div><div class="kanban-cards" id="cards-returned"></div></section>
-</div><div class="footer"><span id="resultCount">عرض الطلبات</span><span>العملة: الدرهم المغربي (MAD) — اسحب البطاقة لتغيير المرحلة أو استخدم القائمة داخلها.</span></div></div>
+</div><div class="footer"><span id="resultCount">عرض الطلبات</span><span id="syncStatus" aria-live="polite">⟳ جارٍ المزامنة…</span><span>العملة: الدرهم المغربي (MAD) — اسحب البطاقة لتغيير المرحلة أو استخدم القائمة داخلها.</span></div></div>
 </section>
 <section id="reportsView" hidden><div class="panel"><div class="panel-head"><h2>ملخص التقارير</h2></div><p>هذه مساحة أولية للتقارير. بعد ربط النظام الحقيقي سنضيف معدل التأكيد، معدل الإلغاء، متوسط زمن الرد، وأخطاء إرسال WhatsApp.</p><div class="stats"><div class="stat"><div class="stat-label">معدل التأكيد الحالي</div><div class="stat-num" id="confirmRate">25%</div><div class="stat-foot">من إجمالي الطلبات التجريبية</div></div><div class="stat"><div class="stat-label">قناة الإرسال</div><div class="stat-num" style="font-size:20px">WhatsApp</div><div class="stat-foot">غير متصلة بعد</div></div></div></div></section>
 <section id="settingsView" hidden><div class="panel"><div class="panel-head"><h2>إعدادات الخدمة</h2></div><p><strong>المتجر:</strong> RIFNA Shopify</p><p><strong>لغة الرسالة:</strong> العربية الفصحى</p><p><strong>قناة التأكيد:</strong> WhatsApp Business Platform</p><p><strong>حالة التكامل:</strong> <span id="integrationStatus">جارٍ فحص إعدادات WhatsApp…</span></p><p><strong>حالة Webhook:</strong> <span id="webhookStatus">جارٍ الفحص…</span></p><p><strong>حالة قالب الرسالة:</strong> <span id="templateStatus">جارٍ الفحص…</span></p><button class="btn primary" id="settingsInfo">إعادة فحص متطلبات الربط</button></div></section>
@@ -146,7 +146,48 @@ const boardStatuses=['pending','confirmed','shipped','out_for_delivery','deliver
 const toastEl=document.getElementById('toast');
 function toast(msg){toastEl.textContent=msg;toastEl.classList.add('show');setTimeout(()=>toastEl.classList.remove('show'),2800)}
 async function api(url,options={}){const response=await fetch(url,{headers:{'Content-Type':'application/json',...(options.headers||{})},...options});const data=await response.json().catch(()=>({}));if(!response.ok)throw new Error(data.error||'حدث خطأ في الاتصال بالخادم.');return data}
-async function loadOrders(){try{const data=await api('/api/orders');orders=data.orders||[];render()}catch(e){toast(e.message)}}
+let lastOrderSnapshot = new Map();
+let hasLoadedOrdersOnce = false;
+let refreshInProgress = false;
+const syncStatusEl = document.getElementById('syncStatus');
+
+function updateSyncStatus(message, isError=false){
+  if(!syncStatusEl)return;
+  syncStatusEl.textContent=message;
+  syncStatusEl.style.color=isError?'#b4232c':'';
+}
+
+async function loadOrders({silent=false}={}){
+  if(refreshInProgress)return;
+  refreshInProgress=true;
+  try{
+    const data=await api('/api/orders');
+    const latest=data.orders||[];
+    const nextSnapshot=new Map(latest.map(o=>[String(o.id),String(o.status||'')]));
+
+    if(hasLoadedOrdersOnce && !silent){
+      const newOrders=latest.filter(o=>!lastOrderSnapshot.has(String(o.id)));
+      const changedOrders=latest.filter(o=>lastOrderSnapshot.has(String(o.id)) &&
+        lastOrderSnapshot.get(String(o.id))!==String(o.status||''));
+      if(newOrders.length){
+        toast(newOrders.length===1?'وصل طلب جديد إلى RIFNA Confirm.':`وصلت ${newOrders.length} طلبات جديدة إلى RIFNA Confirm.`);
+      }else if(changedOrders.length){
+        toast(`تم تحديث حالة ${changedOrders.length} من الطلبات.`);
+      }
+    }
+
+    orders=latest;
+    lastOrderSnapshot=nextSnapshot;
+    hasLoadedOrdersOnce=true;
+    render();
+    updateSyncStatus('● متصل — آخر تحديث: '+new Date().toLocaleTimeString('ar-MA'));
+  }catch(e){
+    updateSyncStatus('● تعذر الاتصال — ستتم إعادة المحاولة تلقائياً',true);
+    if(!silent)toast(e.message);
+  }finally{
+    refreshInProgress=false;
+  }
+}
 function render(){
  const q=document.getElementById('search').value.trim().toLowerCase(),f=document.getElementById('statusFilter').value;
  const days=document.getElementById('dateFilter').value;
@@ -197,7 +238,7 @@ function render(){
 async function changeStatus(order,status,control){
  if(!order||order.status===status)return;
  if(control)control.disabled=true;
- try{const data=await api(`/api/orders/${encodeURIComponent(order.id)}/status`,{method:'PATCH',body:JSON.stringify({status})});Object.assign(order,data.order);render();toast(`تم نقل ${order.id} إلى: ${labels[status]||status}`)}
+ try{const data=await api(`/api/orders/${encodeURIComponent(order.id)}/status`,{method:'PATCH',body:JSON.stringify({status})});Object.assign(order,data.order);lastOrderSnapshot.set(String(order.id),String(order.status||''));render();toast(`تم نقل ${order.id} إلى: ${labels[status]||status}`)}
  catch(err){toast(err.message);if(control)control.value=order.status}
  finally{if(control)control.disabled=false}
 }
@@ -268,4 +309,6 @@ async function refreshIntegrationStatus(){
 document.getElementById('settingsInfo').onclick=refreshIntegrationStatus;
 refreshIntegrationStatus();
 loadOrders();
+// مزامنة الطلبات والحالات تلقائياً كل 10 ثوانٍ دون إعادة تحميل الصفحة.
+setInterval(()=>loadOrders({silent:false}),10000);
 </script></body></html>
