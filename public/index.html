@@ -108,6 +108,11 @@ html,body{width:100%;min-width:0;overflow-x:hidden}
   .modal-actions .btn{flex:1 1 auto}
 }
 
+
+.order-card-actions{display:flex;gap:6px;align-items:center;margin-top:8px}
+.order-card-actions select{flex:1;min-width:0}
+.send-whatsapp-btn{border:1px solid #18734f;background:#0b5d3d;color:#fff;border-radius:8px;padding:7px 9px;font-size:11px;cursor:pointer;white-space:nowrap}
+.send-whatsapp-btn:disabled{opacity:.6;cursor:wait}
 </style></head>
 <body>
 <div class="app">
@@ -164,10 +169,20 @@ function render(){
   items.forEach(o=>{
    const card=document.createElement('article');card.className='order-card';card.draggable=true;card.dataset.id=o.id;
    const options=boardStatuses.map(s=>`<option value="${s}" ${((status==='returned'&&(o.status==='returned'||o.status==='cancelled'))?s==='returned':o.status===s)?'selected':''}>${labels[s]}</option>`).join('');
-   card.innerHTML=`<div class="order-card-top"><div class="order-card-top-actions"><button type="button" class="delete-order-btn" title="حذف من لوحة RIFNA فقط" aria-label="حذف الطلب ${escapeHtml(o.id)}">×</button><strong>${escapeHtml(o.id)}</strong></div><span class="order-card-amount">${Number(o.amount).toLocaleString('en-US')} DH</span></div><div class="order-card-name">${escapeHtml(o.name)}</div><div class="order-card-meta">${escapeHtml(o.phone)}<br>${o.source==='shopify'?'طلب Shopify':'طلب RIFNA'} · ${escapeHtml(o.date||'')}</div><select aria-label="تغيير حالة الطلب">${options}</select>`;
+   card.innerHTML=`<div class="order-card-top"><div class="order-card-top-actions"><button type="button" class="delete-order-btn" title="حذف من لوحة RIFNA فقط" aria-label="حذف الطلب ${escapeHtml(o.id)}">×</button><strong>${escapeHtml(o.id)}</strong></div><span class="order-card-amount">${Number(o.amount).toLocaleString('en-US')} DH</span></div><div class="order-card-name">${escapeHtml(o.name)}</div><div class="order-card-meta">${escapeHtml(o.phone)}<br>${o.source==='shopify'?'طلب Shopify':'طلب RIFNA'} · ${escapeHtml(o.date||'')}</div><div class="order-card-actions"><select aria-label="تغيير حالة الطلب">${options}</select><button type="button" class="send-whatsapp-btn">إرسال واتساب</button></div>`;
    card.addEventListener('dragstart',e=>{e.dataTransfer.setData('text/plain',o.id);card.classList.add('dragging')});
    card.addEventListener('dragend',()=>card.classList.remove('dragging'));
    card.querySelector('select').addEventListener('change',e=>changeStatus(o,e.target.value,e.target));
+   card.querySelector('.send-whatsapp-btn').addEventListener('click',async e=>{
+    e.stopPropagation();
+    const button=e.currentTarget;
+    button.disabled=true;button.textContent='جارٍ الإرسال…';
+    try{
+     const result=await api(`/api/orders/${encodeURIComponent(o.id)}/send-whatsapp`,{method:'POST'});
+     toast(result.sent?'تم إرسال قالب تأكيد الطلب عبر WhatsApp.':'تعذر تأكيد الإرسال.');
+    }catch(error){toast(error.message)}
+    finally{button.disabled=false;button.textContent='إرسال واتساب'}
+   });
    card.querySelector('.delete-order-btn').addEventListener('click',e=>{e.stopPropagation();openDeleteModal(o)});
    list.appendChild(card);
   });

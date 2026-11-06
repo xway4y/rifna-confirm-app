@@ -255,6 +255,27 @@ app.post('/api/orders', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: 'تعذر حفظ الطلب.' }); }
 });
 
+// Send the approved WhatsApp order-confirmation template on demand from the dashboard.
+// This is useful for testing manual orders and retrying a failed delivery.
+app.post('/api/orders/:id/send-whatsapp', async (req, res) => {
+  try {
+    const id = decodeURIComponent(req.params.id);
+    const orders = await readOrders();
+    const order = orders.find(item => item.id === id);
+    if (!order) return res.status(404).json({ error: 'لم يتم العثور على الطلب.' });
+    if (!normalizeWhatsAppPhone(order.phone)) {
+      return res.status(400).json({ error: 'رقم هاتف الزبون غير صالح. أدخل رقماً مغربياً بصيغة 06 أو 07.' });
+    }
+    const result = await sendOrderConfirmation(order);
+    const messageId = result.messages?.[0]?.id || null;
+    console.log(`WhatsApp confirmation manually sent for ${order.id}: ${messageId || 'accepted'}`);
+    return res.json({ sent: true, messageId, orderId: order.id });
+  } catch (error) {
+    console.error('Manual WhatsApp send failed:', error.message);
+    return res.status(502).json({ error: `فشل إرسال WhatsApp: ${error.message}` });
+  }
+});
+
 // Delete one order from RIFNA dashboard storage only. This route never calls Shopify.
 app.delete('/api/orders/:id', async (req, res) => {
   try {
