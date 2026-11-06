@@ -183,7 +183,7 @@ app.get('/health', async (_req, res) => {
       service: 'RIFNA Confirm',
       mode: USE_POSTGRES ? 'postgresql' : 'local-json',
       database: USE_POSTGRES ? 'connected' : 'not configured',
-      integrations: USE_POSTGRES ? 'Shopify connection available via /auth/shopify; WhatsApp not connected yet' : 'PostgreSQL required for Shopify connection'
+      integrations: USE_POSTGRES ? `Shopify available; WhatsApp ${process.env.WHATSAPP_ACCESS_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID ? 'configured' : 'not configured'}` : 'PostgreSQL required for Shopify connection'
     });
   } catch (error) {
     console.error('Health check database error:', error.message);
@@ -450,6 +450,101 @@ app.patch('/api/orders/:id/status', async (req, res) => {
   }
 });
 
+// WhatsApp Cloud API helpers. Secrets and IDs are configured only in Hostless environment variables.
+function normalizeWhatsAppPhone(value) {
+  let digits = String(value || '').replace(/\D/g, '');
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.startsWith('0') && digits.length === 10) digits = `212${digits.slice(1)}`;
+  if (digits.length === 9 && digits.startsWith('6')) digits = `212${digits}`;
+  return digits;
+}
+
+function whatsappConfig() {
+  return {
+    token: process.env.WHATSAPP_ACCESS_TOKEN,
+    phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID,
+    apiVersion: process.env.WHATSAPP_API_VERSION || 'v27.0',
+    templateName: process.env.WHATSAPP_ORDER_TEMPLATE || 'rifna_order_confirmation'
+  };
+}
+
+async function sendWhatsApp(payload) {
+  const config = whatsappConfig();
+  if (!config.token || !config.phoneNumberId) throw new Error('WhatsApp is not configured: set WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID.');
+  const response = await fetch(`https://graph.facebook.com/${config.apiVersion}/${config.phoneNumberId}/messages`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${config.token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ messaging_product: 'whatsapp', ...payload })
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(`WhatsApp API ${response.status}: ${result.error?.message || JSON.stringify(result)}`);
+  return result;
+}
+
+async function sendOrderConfirmation(order) {
+  const to = normalizeWhatsAppPhone(order.phone);
+  if (!to) throw new Error('Customer phone number is missing or invalid.');
+  const amount = `${Number(order.amount || 0).toLocaleString('en-US')} درهم`;
+  return sendWhatsApp({
+    to,
+    type: 'template',
+    template: {
+      name: whatsappConfig().templateName,
+      language: { code: 'ar' },
+      components: [
+        { type: 'body', parameters: [
+          { type: 'text', text: String(order.name || 'زبون ريفنا') },
+          { type: 'text', text: String(order.id || '') },
+          { type: 'text', text: amount }
+        ] },
+        { type: 'button', sub_type: 'quick_reply', index: '0', parameters: [{ type: 'payload', payload: `RIFNA_CONFIRM:${order.shopifyOrderId || order.id}` }] },
+        { type: 'button', sub_type: 'quick_reply', index: '1', parameters: [{ type: 'payload', payload: `RIFNA_CANCEL:${order.shopifyOrderId || order.id}` }] }
+      ]
+    }
+  });
+}
+
+async function sendConfirmationThanks(order) {
+  const to = normalizeWhatsAppPhone(order.phone);
+  if (!to) throw new Error('Customer phone number is missing or invalid.');
+  return sendWhatsApp({
+    to,
+    type: 'text',
+    text: { body: `شكراً لك ${order.name || ''} 💚 تم تأكيد طلبك ${order.id} بنجاح. شكراً لثقتك في RIFNA 🍓` }
+  });
+}
+
+async function processWhatsAppReply(payload) {
+  const entries = payload?.entry || [];
+  for (const entry of entries) for (const change of (entry.changes || [])) {
+    const messages = change.value?.messages || [];
+    for (const message of messages) {
+      const buttonPayload = message.button?.payload || message.interactive?.button_reply?.id || '';
+      const match = /^(RIFNA_CONFIRM|RIFNA_CANCEL):(.+)$/.exec(buttonPayload);
+      if (!match) continue;
+      const [, action, reference] = match;
+      const orders = await readOrders();
+      const order = orders.find(item => String(item.shopifyOrderId || '') === reference || String(item.id) === reference);
+      if (!order) {
+        console.warn('WhatsApp reply references an unknown RIFNA order:', reference);
+        continue;
+      }
+      if (order.status === 'confirmed' && action === 'RIFNA_CONFIRM') continue;
+      if (order.status === 'cancelled' && action === 'RIFNA_CANCEL') continue;
+      const nextStatus = action === 'RIFNA_CONFIRM' ? 'confirmed' : 'cancelled';
+      // Keep Shopify and local status consistent: do not acknowledge a reply if Shopify update fails.
+      await syncShopifyOrderTag(order, nextStatus);
+      order.status = nextStatus;
+      order.updatedAt = new Date().toISOString();
+      await saveOrders(orders);
+      if (nextStatus === 'confirmed') {
+        try { await sendConfirmationThanks(order); }
+        catch (error) { console.error('WhatsApp thank-you message failed:', error.message); }
+      }
+    }
+  }
+}
+
 // Shopify orders/create webhook. Register this URL in Shopify only after the app version
 // has the required scopes and SHOPIFY_CLIENT_SECRET is configured in Hostless.
 app.post('/webhooks/shopify/orders-create', async (req, res) => {
@@ -521,6 +616,17 @@ app.post('/webhooks/shopify/orders-create', async (req, res) => {
         await saveOrders(orders);
       }
       console.log(`Shopify order imported: ${order.id}`);
+      if (!order.cancelled_at && order.phone) {
+        try {
+          const sent = await sendOrderConfirmation(order);
+          console.log(`WhatsApp confirmation template sent for ${order.id}: ${sent.messages?.[0]?.id || 'accepted'}`);
+        } catch (whatsappError) {
+          // Do not make Shopify retry and duplicate the imported order because WhatsApp is temporarily unavailable.
+          console.error(`WhatsApp confirmation send failed for ${order.id}:`, whatsappError.message);
+        }
+      } else if (!order.phone) {
+        console.warn(`WhatsApp confirmation skipped for ${order.id}: no customer phone number.`);
+      }
       return res.status(200).json({ received: true, imported: true });
     } finally {
       if (client) client.release();
@@ -539,6 +645,17 @@ app.get('/webhooks/whatsapp', (req, res) => {
     return res.status(200).send(String(challenge));
   }
   return res.sendStatus(403);
+});
+
+// Receive customer quick-reply button clicks from WhatsApp Cloud API.
+app.post('/webhooks/whatsapp', async (req, res) => {
+  // Acknowledge quickly; Meta retries webhook deliveries if the endpoint times out.
+  res.sendStatus(200);
+  try {
+    await processWhatsAppReply(req.body);
+  } catch (error) {
+    console.error('WhatsApp webhook processing error:', error.message);
+  }
 });
 
 initializeStorage().then(() => {
