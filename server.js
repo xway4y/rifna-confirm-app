@@ -191,6 +191,26 @@ app.get('/health', async (_req, res) => {
   }
 });
 
+// Safe integration status for the dashboard: expose readiness flags only, never secrets.
+app.get('/api/integrations/status', (_req, res) => {
+  const hasToken = Boolean(String(process.env.WHATSAPP_ACCESS_TOKEN || '').trim());
+  const hasPhoneNumberId = Boolean(String(process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim());
+  const hasVerifyToken = Boolean(String(process.env.WHATSAPP_VERIFY_TOKEN || '').trim());
+  const hasTemplateName = Boolean(String(process.env.WHATSAPP_ORDER_TEMPLATE || 'rifna_order_confirmation').trim());
+  res.set('Cache-Control', 'no-store');
+  res.json({
+    shopify: Boolean(process.env.SHOPIFY_CLIENT_ID && process.env.SHOPIFY_CLIENT_SECRET),
+    whatsapp: {
+      configured: hasToken && hasPhoneNumberId,
+      token: hasToken,
+      phoneNumberId: hasPhoneNumberId,
+      webhookVerifyToken: hasVerifyToken,
+      templateName: hasTemplateName,
+      readyToSend: hasToken && hasPhoneNumberId && hasTemplateName
+    }
+  });
+});
+
 function maskPhone(phone) {
   const value = String(phone || '');
   if (value.length <= 5) return value;

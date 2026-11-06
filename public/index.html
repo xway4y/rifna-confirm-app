@@ -128,7 +128,7 @@ html,body{width:100%;min-width:0;overflow-x:hidden}
 </div><div class="footer"><span id="resultCount">عرض الطلبات</span><span>العملة: الدرهم المغربي (MAD) — اسحب البطاقة لتغيير المرحلة أو استخدم القائمة داخلها.</span></div></div>
 </section>
 <section id="reportsView" hidden><div class="panel"><div class="panel-head"><h2>ملخص التقارير</h2></div><p>هذه مساحة أولية للتقارير. بعد ربط النظام الحقيقي سنضيف معدل التأكيد، معدل الإلغاء، متوسط زمن الرد، وأخطاء إرسال WhatsApp.</p><div class="stats"><div class="stat"><div class="stat-label">معدل التأكيد الحالي</div><div class="stat-num" id="confirmRate">25%</div><div class="stat-foot">من إجمالي الطلبات التجريبية</div></div><div class="stat"><div class="stat-label">قناة الإرسال</div><div class="stat-num" style="font-size:20px">WhatsApp</div><div class="stat-foot">غير متصلة بعد</div></div></div></div></section>
-<section id="settingsView" hidden><div class="panel"><div class="panel-head"><h2>إعدادات الخدمة</h2></div><p><strong>المتجر:</strong> RIFNA Shopify</p><p><strong>لغة الرسالة:</strong> العربية الفصحى</p><p><strong>قناة التأكيد:</strong> WhatsApp Business Platform</p><p><strong>حالة التكامل:</strong> غير متصل — نحتاج إعداد مفاتيح الوصول وWebhooks بأمان.</p><p><strong>حالة قالب الرسالة:</strong> لم يتم إعداده بعد.</p><button class="btn primary" id="settingsInfo">عرض متطلبات الربط</button></div></section>
+<section id="settingsView" hidden><div class="panel"><div class="panel-head"><h2>إعدادات الخدمة</h2></div><p><strong>المتجر:</strong> RIFNA Shopify</p><p><strong>لغة الرسالة:</strong> العربية الفصحى</p><p><strong>قناة التأكيد:</strong> WhatsApp Business Platform</p><p><strong>حالة التكامل:</strong> <span id="integrationStatus">جارٍ فحص إعدادات WhatsApp…</span></p><p><strong>حالة Webhook:</strong> <span id="webhookStatus">جارٍ الفحص…</span></p><p><strong>حالة قالب الرسالة:</strong> <span id="templateStatus">جارٍ الفحص…</span></p><button class="btn primary" id="settingsInfo">إعادة فحص متطلبات الربط</button></div></section>
 </main></div>
 <div class="toast" id="toast" role="status"></div>
 <div class="modal-back" id="modalBack"><div class="modal"><h2>إضافة طلب تجريبي</h2><p class="sub">أدخل بيانات افتراضية لاختبار لوحة التحكم فقط.</p><label>اسم الزبون</label><input id="newName" placeholder="مثال: أمينة محمد"><label>رقم الهاتف</label><input id="newPhone" placeholder="06XXXXXXXX" inputmode="tel"><label>المبلغ (درهم)</label><input id="newAmount" type="number" min="1" placeholder="199"><div class="modal-actions"><button class="btn primary" id="saveOrder">إضافة الطلب</button><button class="btn" id="closeModal">إلغاء</button></div></div></div>
@@ -232,6 +232,25 @@ themeBtn.addEventListener('click',()=>{
   try{localStorage.setItem('rifna-confirm-theme',next)}catch(e){}
 });
 document.getElementById('exportBtn').onclick=()=>{let csv='Order,Customer,Phone,Amount,Status,Date\n'+orders.map(o=>[o.id,o.name,o.phone,o.amount,labels[o.status]||o.status,o.date].map(v=>'"'+String(v).replaceAll('"','""')+'"').join(',')).join('\n');let a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv;charset=utf-8;'}));a.download='rifna-confirm-orders.csv';a.click();URL.revokeObjectURL(a.href);toast('تم تصدير بيانات الطلبات.')};
-document.getElementById('settingsInfo').onclick=()=>toast('الخطوات التالية: ربط Shopify Webhooks ثم WhatsApp Cloud API.');
+async function refreshIntegrationStatus(){
+  const statusEl=document.getElementById('integrationStatus');
+  const webhookEl=document.getElementById('webhookStatus');
+  const templateEl=document.getElementById('templateStatus');
+  if(!statusEl||!webhookEl||!templateEl)return;
+  statusEl.textContent='جارٍ الفحص…';webhookEl.textContent='جارٍ الفحص…';templateEl.textContent='جارٍ الفحص…';
+  try{
+    const data=await api('/api/integrations/status');
+    const wa=data.whatsapp||{};
+    statusEl.textContent=wa.configured?'الإعدادات موجودة — لم يتم اختبار الإرسال بعد':'غير مكتمل — تحقق من Access Token وPhone Number ID';
+    statusEl.style.color=wa.configured?'#16a34a':'#d97706';
+    webhookEl.textContent=wa.webhookVerifyToken?'مفتاح التحقق موجود في الخادم':'مفتاح Webhook غير مضبوط';
+    templateEl.textContent=wa.templateName?'اسم القالب مضبوط؛ يلزم التأكد من اعتماده في WhatsApp Manager':'اسم القالب غير مضبوط';
+  }catch(error){
+    statusEl.textContent='تعذر فحص الحالة: '+error.message;
+    webhookEl.textContent='غير معروف';templateEl.textContent='غير معروف';
+  }
+}
+document.getElementById('settingsInfo').onclick=refreshIntegrationStatus;
+refreshIntegrationStatus();
 loadOrders();
 </script></body></html>
