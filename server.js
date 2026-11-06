@@ -609,6 +609,8 @@ app.post('/webhooks/shopify/orders-create', async (req, res) => {
 
     const shopifyOrderId = String(payload.id);
     const client = USE_POSTGRES ? await pool.connect() : null;
+    let order;
+    let inserted = false;
     try {
       if (USE_POSTGRES) {
         const existing = await client.query(
@@ -630,7 +632,7 @@ app.post('/webhooks/shopify/orders-create', async (req, res) => {
       const orderNumber = payload.name || (payload.order_number != null ? `#${payload.order_number}` : `#${shopifyOrderId}`);
       const parsedCreated = payload.created_at ? new Date(payload.created_at) : new Date();
       const created = Number.isNaN(parsedCreated.getTime()) ? new Date() : parsedCreated;
-      const order = {
+      order = {
         id: String(orderNumber).startsWith('#') ? String(orderNumber) : `#${orderNumber}`,
         shopifyOrderId,
         name: customerName,
@@ -644,10 +646,12 @@ app.post('/webhooks/shopify/orders-create', async (req, res) => {
 
       if (USE_POSTGRES) {
         const positionResult = await client.query('SELECT COALESCE(MAX(position), -1) + 1 AS next_position FROM rifna_orders');
-        await client.query(
+        const insertResult = await client.query(
           'INSERT INTO rifna_orders (id, order_data, position) VALUES ($1, $2::jsonb, $3) ON CONFLICT DO NOTHING',
           [order.id, JSON.stringify(order), positionResult.rows[0].next_position]
         );
+        // Only the webhook delivery that actually inserted the row may send the WhatsApp message.
+        inserted = insertResult.rowCount === 1;
       } else {
         const orders = await readOrders();
         if (orders.some(o => String(o.shopifyOrderId || '') === shopifyOrderId)) {
@@ -655,23 +659,28 @@ app.post('/webhooks/shopify/orders-create', async (req, res) => {
         }
         orders.unshift(order);
         await saveOrders(orders);
+        inserted = true;
       }
-      console.log(`Shopify order imported: ${order.id}`);
-      if (!order.cancelled_at && order.phone) {
-        try {
-          const sent = await sendOrderConfirmation(order);
-          console.log(`WhatsApp confirmation template sent for ${order.id}: ${sent.messages?.[0]?.id || 'accepted'}`);
-        } catch (whatsappError) {
-          // Do not make Shopify retry and duplicate the imported order because WhatsApp is temporarily unavailable.
-          console.error(`WhatsApp confirmation send failed for ${order.id}:`, whatsappError.message);
-        }
-      } else if (!order.phone) {
-        console.warn(`WhatsApp confirmation skipped for ${order.id}: no customer phone number.`);
-      }
-      return res.status(200).json({ received: true, imported: true });
     } finally {
+      // Release the database connection before making the external WhatsApp API request.
       if (client) client.release();
     }
+
+    if (!inserted) return res.status(200).json({ received: true, duplicate: true });
+
+    console.log(`Shopify order imported: ${order.id}`);
+    if (order.status !== 'cancelled' && order.phone) {
+      try {
+        const sent = await sendOrderConfirmation(order);
+        console.log(`WhatsApp confirmation template sent for ${order.id}: ${sent.messages?.[0]?.id || 'accepted'}`);
+      } catch (whatsappError) {
+        // Do not make Shopify retry and duplicate the imported order because WhatsApp is temporarily unavailable.
+        console.error(`WhatsApp confirmation send failed for ${order.id}:`, whatsappError.message);
+      }
+    } else if (!order.phone) {
+      console.warn(`WhatsApp confirmation skipped for ${order.id}: no customer phone number.`);
+    }
+    return res.status(200).json({ received: true, imported: true });
   } catch (error) {
     console.error('Shopify webhook import error:', error);
     return res.status(500).json({ error: 'Could not import Shopify order.' });
