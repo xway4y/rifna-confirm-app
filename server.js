@@ -25,6 +25,8 @@ const pool = USE_POSTGRES
   : null;
 
 app.use('/webhooks/shopify/orders-create', express.raw({ type: 'application/json' }));
+// AMEEX signs the exact raw JSON body; keep it as a Buffer for signature verification.
+app.use('/webhooks/ameex', express.raw({ type: 'application/json', limit: '1mb' }));
 app.use(express.json({ limit: '1mb' }));
 
 function safeCompare(a, b) {
@@ -39,7 +41,8 @@ app.use((req, res, next) => {
     req.path === '/health' ||
     req.path === '/webhooks/shopify/orders-create' ||
     req.path === '/auth/shopify/callback' ||
-    req.path === '/webhooks/whatsapp'
+    req.path === '/webhooks/whatsapp' ||
+    req.path === '/webhooks/ameex'
   ) return next();
 
   const username = process.env.ADMIN_USERNAME;
@@ -197,9 +200,11 @@ app.get('/api/integrations/status', (_req, res) => {
   const hasPhoneNumberId = Boolean(String(process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim());
   const hasVerifyToken = Boolean(String(process.env.WHATSAPP_VERIFY_TOKEN || '').trim());
   const hasTemplateName = Boolean(String(process.env.WHATSAPP_ORDER_TEMPLATE || 'rifna_order_confirmation').trim());
+  const hasAmeexSecret = Boolean(String(process.env.AMEEX_WEBHOOK_SECRET || '').trim());
   res.set('Cache-Control', 'no-store');
   res.json({
     shopify: Boolean(process.env.SHOPIFY_CLIENT_ID && process.env.SHOPIFY_CLIENT_SECRET),
+    ameex: { webhookSecretConfigured: hasAmeexSecret },
     whatsapp: {
       configured: hasToken && hasPhoneNumberId,
       token: hasToken,
@@ -257,6 +262,34 @@ app.post('/api/orders', async (req, res) => {
 
 // Send the approved WhatsApp order-confirmation template on demand from the dashboard.
 // This is useful for testing manual orders and retrying a failed delivery.
+// Attach an AMEEX parcel code to an existing order. The dashboard can call this
+// after the parcel is created in AMEEX; never expose or accept API credentials here.
+app.patch('/api/orders/:id/tracking', async (req, res) => {
+  try {
+    const id = decodeURIComponent(req.params.id);
+    const trackingCode = String(req.body?.trackingCode || '').trim();
+    if (!trackingCode || trackingCode.length > 100) {
+      return res.status(400).json({ error: 'أدخل رقم تتبع AMEEX صالحاً.' });
+    }
+    const orders = await readOrders();
+    const order = orders.find(item => item.id === id);
+    if (!order) return res.status(404).json({ error: 'لم يتم العثور على الطلب.' });
+    const duplicate = orders.find(item => item.id !== id && String(item.trackingCode || '') === trackingCode);
+    if (duplicate) return res.status(409).json({ error: 'رقم التتبع مرتبط بطلب آخر.' });
+    order.trackingCode = trackingCode;
+    order.ameexTracking = order.ameexTracking || {
+      status: null, statusName: null, comment: null, updatedAt: null,
+      notifications: { shipped: false, cityArrival: false, delivered: false }
+    };
+    order.updatedAt = new Date().toISOString();
+    await saveOrders(orders);
+    return res.json({ order: publicOrder(order), trackingLinked: true });
+  } catch (error) {
+    console.error('AMEEX tracking link error:', error);
+    return res.status(500).json({ error: 'تعذر ربط رقم تتبع AMEEX بالطلب.' });
+  }
+});
+
 app.post('/api/orders/:id/send-whatsapp', async (req, res) => {
   try {
     const id = decodeURIComponent(req.params.id);
@@ -684,6 +717,89 @@ app.post('/webhooks/shopify/orders-create', async (req, res) => {
   } catch (error) {
     console.error('Shopify webhook import error:', error);
     return res.status(500).json({ error: 'Could not import Shopify order.' });
+  }
+});
+
+// AMEEX sends signed POST notifications whenever a parcel status changes.
+// Signature format documented by AMEEX: X-Ameex-Signature: t=<unix>,v1=<hex>
+// HMAC input: "<timestamp>.<exact raw request body>".
+function verifyAmeexSignature(header, rawBody, secret) {
+  if (!header || !Buffer.isBuffer(rawBody) || !secret) return false;
+  const match = /^t=(\d+),v1=([a-f0-9]{64})$/i.exec(String(header).trim());
+  if (!match) return false;
+  const timestamp = Number(match[1]);
+  if (!Number.isSafeInteger(timestamp)) return false;
+  const toleranceSeconds = Number(process.env.AMEEX_WEBHOOK_TOLERANCE_SECONDS || 300);
+  if (Math.abs(Math.floor(Date.now() / 1000) - timestamp) > toleranceSeconds) return false;
+  const expected = crypto.createHmac('sha256', secret)
+    .update(`${match[1]}.`)
+    .update(rawBody)
+    .digest();
+  const supplied = Buffer.from(match[2], 'hex');
+  return supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected);
+}
+
+function isAmeexSandboxEvent(value) {
+  return value === true || value === 1 || String(value || '').toLowerCase() === 'true';
+}
+
+app.post('/webhooks/ameex', async (req, res) => {
+  const secret = String(process.env.AMEEX_WEBHOOK_SECRET || '').trim();
+  if (!secret) return res.status(503).json({ error: 'AMEEX webhook secret is not configured.' });
+  if (!Buffer.isBuffer(req.body)) {
+    return res.status(400).json({ error: 'AMEEX webhook body must be JSON.' });
+  }
+  if (!verifyAmeexSignature(req.get('X-Ameex-Signature'), req.body, secret)) {
+    return res.status(401).json({ error: 'Invalid AMEEX webhook signature.' });
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(req.body.toString('utf8'));
+  } catch {
+    return res.status(400).json({ error: 'Invalid AMEEX JSON payload.' });
+  }
+
+  const trackingCode = String(payload.CODE || '').trim();
+  const status = String(payload.STATUT || '').trim();
+  if (!trackingCode || !status) {
+    return res.status(400).json({ error: 'AMEEX payload must include CODE and STATUT.' });
+  }
+
+  // Sandbox events validate delivery/signature only and must never alter real orders.
+  if (isAmeexSandboxEvent(payload.SANDBOX)) {
+    console.log(`AMEEX sandbox webhook received for ${trackingCode}: ${status}`);
+    return res.status(200).json({ received: true, sandbox: true });
+  }
+
+  try {
+    const orders = await readOrders();
+    const order = orders.find(item => String(item.trackingCode || '') === trackingCode);
+    if (!order) {
+      console.warn(`AMEEX webhook received for an unlinked tracking code: ${trackingCode}`);
+      return res.status(200).json({ received: true, matched: false });
+    }
+
+    const previous = order.ameexTracking || {};
+    order.ameexTracking = {
+      ...previous,
+      status,
+      statusName: String(payload.STATUT_NAME || ''),
+      statusColor: String(payload.STATUT_COLOR || ''),
+      subStatus: String(payload.STATUT_S || ''),
+      subStatusName: String(payload.STATUT_S_NAME || ''),
+      comment: String(payload.COMMENT || ''),
+      updatedAt: new Date().toISOString(),
+      notifications: previous.notifications || { shipped: false, cityArrival: false, delivered: false }
+    };
+    order.updatedAt = new Date().toISOString();
+    await saveOrders(orders);
+
+    console.log(`AMEEX tracking updated for ${order.id} (${trackingCode}): ${status}`);
+    return res.status(200).json({ received: true, matched: true, orderId: order.id, status });
+  } catch (error) {
+    console.error('AMEEX webhook processing error:', error);
+    return res.status(500).json({ error: 'Could not process AMEEX webhook.' });
   }
 });
 
