@@ -132,7 +132,21 @@ html,body{width:100%;min-width:0;overflow-x:hidden}
 <section class="kanban-col col-returned" data-status="returned"><div class="kanban-col-head">🔴 مرتجع / ملغى <span class="kanban-count" id="count-returned">0</span></div><div class="kanban-cards" id="cards-returned"></div></section>
 </div><div class="footer"><span id="resultCount">عرض الطلبات</span><span id="syncStatus" aria-live="polite">⟳ جارٍ المزامنة…</span><span>العملة: الدرهم المغربي (MAD) — اسحب البطاقة لتغيير المرحلة أو استخدم القائمة داخلها.</span></div></div>
 </section>
-<section id="reportsView" hidden><div class="panel"><div class="panel-head"><h2>ملخص التقارير</h2></div><p>هذه مساحة أولية للتقارير. بعد ربط النظام الحقيقي سنضيف معدل التأكيد، معدل الإلغاء، متوسط زمن الرد، وأخطاء إرسال WhatsApp.</p><div class="stats"><div class="stat"><div class="stat-label">معدل التأكيد الحالي</div><div class="stat-num" id="confirmRate">25%</div><div class="stat-foot">من إجمالي الطلبات التجريبية</div></div><div class="stat"><div class="stat-label">قناة الإرسال</div><div class="stat-num" style="font-size:20px">WhatsApp</div><div class="stat-foot">غير متصلة بعد</div></div></div></div></section>
+<section id="reportsView" hidden>
+<div class="panel">
+ <div class="panel-head"><h2>تقارير الأداء والمبيعات</h2><div class="filters"><select id="reportPeriod" aria-label="نوع التقرير"><option value="daily">تقرير يومي — آخر 7 أيام</option><option value="weekly">تقرير أسبوعي — آخر 4 أسابيع</option><option value="all">كل الفترة</option></select><button class="btn" id="exportReportBtn" type="button" style="display:none">تصدير التقرير CSV</button></div></div>
+ <div class="stats">
+  <div class="stat"><div class="stat-label">إجمالي الطلبات</div><div class="stat-num" id="reportTotal">0</div><div class="stat-foot">خلال الفترة المحددة</div></div>
+  <div class="stat"><div class="stat-label">الطلبات المؤكدة</div><div class="stat-num" id="reportConfirmed">0</div><div class="stat-foot">تشمل المؤكد والشحن والتسليم</div></div>
+  <div class="stat"><div class="stat-label">الطلبات الملغاة</div><div class="stat-num" id="reportCancelled">0</div><div class="stat-foot">ملغاة أو مرتجعة</div></div>
+  <div class="stat"><div class="stat-label">معدل التأكيد</div><div class="stat-num" id="reportConfirmRate">0%</div><div class="stat-foot">من إجمالي الطلبات</div></div>
+  <div class="stat"><div class="stat-label">معدل الإلغاء</div><div class="stat-num" id="reportCancelRate">0%</div><div class="stat-foot">من إجمالي الطلبات</div></div>
+  <div class="stat"><div class="stat-label">قيمة الطلبات المؤكدة</div><div class="stat-num" id="reportSales">0 DH</div><div class="stat-foot">قيمة الطلبات المؤكدة وما بعدها</div></div>
+ </div>
+ <div class="panel-head" style="margin-top:24px"><h2 id="reportBreakdownTitle">تفصيل يومي</h2><span class="sub" id="reportPeriodHint">يتم تحديث التقارير تلقائياً مع الطلبات</span></div>
+ <div class="table-wrap"><table style="min-width:650px"><thead><tr><th>الفترة</th><th>إجمالي الطلبات</th><th>مؤكدة</th><th>ملغاة</th><th>معدل التأكيد</th><th>قيمة المؤكد (DH)</th></tr></thead><tbody id="reportRows"><tr><td colspan="6" class="empty">لا توجد بيانات بعد</td></tr></tbody></table></div>
+</div>
+</section>
 <section id="settingsView" hidden><div class="panel"><div class="panel-head"><h2>إعدادات الخدمة</h2></div><p><strong>المتجر:</strong> RIFNA Shopify</p><p><strong>لغة الرسالة:</strong> العربية الفصحى</p><p><strong>قناة التأكيد:</strong> WhatsApp Business Platform</p><p><strong>حالة التكامل:</strong> <span id="integrationStatus">جارٍ فحص إعدادات WhatsApp…</span></p><p><strong>حالة Webhook:</strong> <span id="webhookStatus">جارٍ الفحص…</span></p><p><strong>حالة قالب الرسالة:</strong> <span id="templateStatus">جارٍ الفحص…</span></p><button class="btn primary" id="settingsInfo">إعادة فحص متطلبات الربط</button></div></section>
 </main></div>
 <div class="toast" id="toast" role="status"></div>
@@ -233,8 +247,57 @@ function render(){
  document.getElementById('pendingStat').textContent=orders.filter(o=>o.status==='pending').length;
  document.getElementById('confirmedStat').textContent=orders.filter(o=>o.status==='confirmed').length;
  document.getElementById('cancelledStat').textContent=orders.filter(o=>o.status==='cancelled'||o.status==='returned').length;
- document.getElementById('confirmRate').textContent=(orders.length?Math.round(orders.filter(o=>['confirmed','shipped','out_for_delivery','delivered'].includes(o.status)).length/orders.length*100):0)+'%';
+ 
+ renderReports();
 }
+function reportDate(order){
+ const raw=order.createdAt||order.date||'';
+ const m=String(raw).match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+ if(m){const parsed=new Date(Number(m[3]),Number(m[2])-1,Number(m[1]));if(!Number.isNaN(parsed.getTime()))return parsed;}
+ const d=raw?new Date(raw):null;
+ if(d && !Number.isNaN(d.getTime()))return d;
+ return null;
+}
+function isReportConfirmed(o){return ['confirmed','shipped','out_for_delivery','delivered'].includes(o.status)}
+function isReportCancelled(o){return ['cancelled','returned'].includes(o.status)}
+function reportGroupKey(date,mode){
+ const d=new Date(date.getFullYear(),date.getMonth(),date.getDate());
+ if(mode==='weekly'){const day=(d.getDay()+6)%7;d.setDate(d.getDate()-day);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');}
+ return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+}
+function reportLabel(key,mode){const [y,m,d]=key.split('-').map(Number);const date=new Date(y,m-1,d);return mode==='weekly'?'أسبوع ابتداءً من '+date.toLocaleDateString('ar-MA') : date.toLocaleDateString('ar-MA');}
+function renderReports(){
+ const selector=document.getElementById('reportPeriod');if(!selector)return;
+ const mode=selector.value||'daily';const now=new Date();let start=null;
+ if(mode==='daily'){start=new Date(now);start.setHours(0,0,0,0);start.setDate(start.getDate()-6);}
+ else if(mode==='weekly'){start=new Date(now);start.setHours(0,0,0,0);start.setDate(start.getDate()-27);}
+ const dated=orders.map(o=>({order:o,date:reportDate(o)})).filter(x=>x.date && (!start||x.date>=start));
+ const subset=dated.map(x=>x.order);const total=subset.length;const confirmed=subset.filter(isReportConfirmed);const cancelled=subset.filter(isReportCancelled);
+ const rate=(n)=>total?Math.round(n/total*100):0;
+ const money=n=>Number(n||0).toLocaleString('en-US',{maximumFractionDigits:2});
+ document.getElementById('reportTotal').textContent=total;
+ document.getElementById('reportConfirmed').textContent=confirmed.length;
+ document.getElementById('reportCancelled').textContent=cancelled.length;
+ document.getElementById('reportConfirmRate').textContent=rate(confirmed.length)+'%';
+ document.getElementById('reportCancelRate').textContent=rate(cancelled.length)+'%';
+ document.getElementById('reportSales').textContent=money(confirmed.reduce((sum,o)=>sum+Number(o.amount||0),0))+' DH';
+ document.getElementById('reportBreakdownTitle').textContent=mode==='weekly'?'تفصيل أسبوعي':mode==='all'?'تفصيل حسب اليوم':'تفصيل يومي';
+ document.getElementById('reportPeriodHint').textContent=mode==='all'?'جميع الطلبات التي يتوفر لها تاريخ':mode==='weekly'?'آخر 4 أسابيع':'آخر 7 أيام';
+ const groups=new Map();
+ dated.forEach(({order,date})=>{const key=reportGroupKey(date,mode==='weekly'?'weekly':'daily');if(!groups.has(key))groups.set(key,[]);groups.get(key).push(order)});
+ const keys=[...groups.keys()].sort().reverse();
+ const tbody=document.getElementById('reportRows');
+ if(!keys.length){tbody.innerHTML='<tr><td colspan="6" class="empty">لا توجد طلبات مؤرخة في هذه الفترة</td></tr>';return;}
+ tbody.innerHTML=keys.map(key=>{const list=groups.get(key),c=list.filter(isReportConfirmed),x=list.filter(isReportCancelled),cr=list.length?Math.round(c.length/list.length*100):0,sales=c.reduce((sum,o)=>sum+Number(o.amount||0),0);return `<tr><td>${reportLabel(key,mode)}</td><td>${list.length}</td><td>${c.length}</td><td>${x.length}</td><td>${cr}%</td><td>${money(sales)}</td></tr>`}).join('');
+}
+document.getElementById('reportPeriod').addEventListener('change',renderReports);
+document.getElementById('exportReportBtn').addEventListener('click',()=>{
+ const mode=document.getElementById('reportPeriod').value;const now=new Date();let start=null;
+ if(mode==='daily'){start=new Date(now);start.setHours(0,0,0,0);start.setDate(start.getDate()-6);}else if(mode==='weekly'){start=new Date(now);start.setHours(0,0,0,0);start.setDate(start.getDate()-27);}
+ const rows=orders.map(o=>({o,d:reportDate(o)})).filter(x=>x.d&&(!start||x.d>=start));
+ const csv='Order,Customer,Amount,Status,Date\n'+rows.map(({o})=>[o.id,o.name,o.amount,labels[o.status]||o.status,o.date||o.createdAt].map(v=>'"'+String(v??'').replaceAll('"','""')+'"').join(',')).join('\n');
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv;charset=utf-8;'}));a.download='rifna-confirm-report-'+mode+'.csv';a.click();URL.revokeObjectURL(a.href);toast('تم تصدير التقرير بنجاح.');
+});
 async function changeStatus(order,status,control){
  if(!order||order.status===status)return;
  if(control)control.disabled=true;
@@ -269,7 +332,7 @@ document.getElementById('confirmDelete').addEventListener('click',async()=>{
  }catch(error){toast(error.message)}
  finally{button.disabled=false}
 });
-document.querySelectorAll('.nav button').forEach(b=>b.addEventListener('click',()=>{document.querySelectorAll('.nav button').forEach(x=>x.classList.remove('active'));b.classList.add('active');let v=b.dataset.view;['orders','reports','settings'].forEach(x=>document.getElementById(x+'View').hidden=x!==v);document.getElementById('pageTitle').textContent={orders:'لوحة تأكيد الطلبات',reports:'التقارير والإحصائيات',settings:'إعدادات الخدمة'}[v];document.getElementById('pageSub').textContent={orders:'تتبع الطلبات وحالة التأكيد في مكان واحد.',reports:'مؤشرات الأداء — بيانات محلية حالياً.',settings:'إعدادات الربط الأساسية لخدمة RIFNA Confirm.'}[v];document.getElementById('addBtn').style.display=v==='orders'?'':'none';document.getElementById('exportBtn').style.display=v==='orders'?'':'none'}));
+document.querySelectorAll('.nav button').forEach(b=>b.addEventListener('click',()=>{document.querySelectorAll('.nav button').forEach(x=>x.classList.remove('active'));b.classList.add('active');let v=b.dataset.view;['orders','reports','settings'].forEach(x=>document.getElementById(x+'View').hidden=x!==v);document.getElementById('pageTitle').textContent={orders:'لوحة تأكيد الطلبات',reports:'التقارير والإحصائيات',settings:'إعدادات الخدمة'}[v];document.getElementById('pageSub').textContent={orders:'تتبع الطلبات وحالة التأكيد في مكان واحد.',reports:'مؤشرات الأداء والمبيعات حسب الفترة اليومية والأسبوعية.',settings:'إعدادات الربط الأساسية لخدمة RIFNA Confirm.'}[v];document.getElementById('addBtn').style.display=v==='orders'?'':'none';document.getElementById('exportBtn').style.display=v==='orders'?'':'none';document.getElementById('exportReportBtn').style.display=v==='reports'?'':'none';if(v==='reports')renderReports()}));
 const modal=document.getElementById('modalBack');document.getElementById('addBtn').onclick=()=>modal.classList.add('show');document.getElementById('closeModal').onclick=()=>modal.classList.remove('show');modal.addEventListener('click',e=>{if(e.target===modal)modal.classList.remove('show')});document.getElementById('saveOrder').onclick=async()=>{let name=document.getElementById('newName').value.trim(),phone=document.getElementById('newPhone').value.trim(),amount=Number(document.getElementById('newAmount').value);if(!name||!phone||amount<=0){toast('يرجى إدخال الاسم والهاتف ومبلغ صحيح.');return}const button=document.getElementById('saveOrder');button.disabled=true;try{const data=await api('/api/orders',{method:'POST',body:JSON.stringify({name,phone,amount})});orders.unshift(data.order);modal.classList.remove('show');document.getElementById('newName').value='';document.getElementById('newPhone').value='';document.getElementById('newAmount').value='';render();toast('تم حفظ الطلب بنجاح.')}catch(e){toast(e.message)}finally{button.disabled=false}};
 // Dark mode: persist the user's choice and update the toggle label.
 const themeBtn=document.getElementById('themeBtn');
