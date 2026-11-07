@@ -25,8 +25,9 @@ const pool = USE_POSTGRES
   : null;
 
 app.use('/webhooks/shopify/orders-create', express.raw({ type: 'application/json' }));
-// AMEEX signs the exact raw JSON body; keep it as a Buffer for signature verification.
-app.use('/webhooks/ameex', express.raw({ type: 'application/json', limit: '1mb' }));
+// AMEEX signs the exact raw request body. Capture it regardless of Content-Type
+// so JSON and application/x-www-form-urlencoded callbacks can both be verified.
+app.use('/webhooks/ameex', express.raw({ type: () => true, limit: '1mb' }));
 app.use(express.json({ limit: '1mb' }));
 
 function safeCompare(a, b) {
@@ -746,23 +747,56 @@ function isAmeexSandboxEvent(value) {
 app.post('/webhooks/ameex', async (req, res) => {
   const secret = String(process.env.AMEEX_WEBHOOK_SECRET || '').trim();
   if (!secret) return res.status(503).json({ error: 'AMEEX webhook secret is not configured.' });
-  if (!Buffer.isBuffer(req.body)) {
-    return res.status(400).json({ error: 'AMEEX webhook body must be JSON.' });
+  if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+    console.warn('AMEEX webhook rejected: empty or unreadable raw body', {
+      contentType: req.get('content-type') || 'missing',
+      contentLength: req.get('content-length') || 'unknown'
+    });
+    return res.status(400).json({ error: 'AMEEX webhook body is empty or unreadable.' });
   }
   if (!verifyAmeexSignature(req.get('X-Ameex-Signature'), req.body, secret)) {
+    console.warn('AMEEX webhook rejected: signature validation failed', {
+      signatureHeaderPresent: Boolean(req.get('X-Ameex-Signature')),
+      contentType: req.get('content-type') || 'missing',
+      bodyBytes: req.body.length
+    });
     return res.status(401).json({ error: 'Invalid AMEEX webhook signature.' });
   }
 
   let payload;
+  const rawText = req.body.toString('utf8');
+  const contentType = String(req.get('content-type') || '').toLowerCase();
   try {
-    payload = JSON.parse(req.body.toString('utf8'));
-  } catch {
-    return res.status(400).json({ error: 'Invalid AMEEX JSON payload.' });
+    if (contentType.includes('application/x-www-form-urlencoded')) {
+      payload = Object.fromEntries(new URLSearchParams(rawText));
+    } else {
+      // AMEEX documentation describes named POST fields; accept JSON and form posts.
+      // If the Content-Type is missing or incorrect, detect JSON by its first character.
+      const trimmed = rawText.trim();
+      if (trimmed.startsWith('{')) {
+        payload = JSON.parse(trimmed);
+      } else {
+        payload = Object.fromEntries(new URLSearchParams(rawText));
+      }
+    }
+  } catch (error) {
+    console.warn('AMEEX webhook rejected: payload parsing failed', {
+      contentType: contentType || 'missing',
+      bodyBytes: req.body.length,
+      parseError: error.message
+    });
+    return res.status(400).json({ error: 'Invalid AMEEX payload format.' });
   }
 
-  const trackingCode = String(payload.CODE || '').trim();
-  const status = String(payload.STATUT || '').trim();
+  const trackingCode = String(payload?.CODE || '').trim();
+  const status = String(payload?.STATUT || '').trim();
   if (!trackingCode || !status) {
+    console.warn('AMEEX webhook rejected: required fields missing', {
+      hasCode: Boolean(trackingCode),
+      hasStatus: Boolean(status),
+      contentType: contentType || 'missing',
+      receivedFields: payload && typeof payload === 'object' ? Object.keys(payload).slice(0, 20) : []
+    });
     return res.status(400).json({ error: 'AMEEX payload must include CODE and STATUT.' });
   }
 
