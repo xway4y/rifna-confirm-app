@@ -229,8 +229,23 @@ function publicOrder(order) {
 }
 
 app.get('/api/orders', async (_req, res) => {
-  try { res.json({ orders: (await readOrders()).map(publicOrder) }); }
-  catch (e) { console.error(e); res.status(500).json({ error: 'تعذر تحميل الطلبات.' }); }
+  try {
+    const allOrders = await readOrders();
+    res.json({ orders: allOrders.filter(order => !order.archivedAt).map(publicOrder) });
+  } catch (e) { console.error(e); res.status(500).json({ error: 'تعذر تحميل الطلبات.' }); }
+});
+
+// Archived delivered orders remain stored permanently and are searchable in Reports.
+app.get('/api/reports/orders', async (_req, res) => {
+  try {
+    const archived = (await readOrders()).filter(order => Boolean(order.archivedAt));
+    archived.sort((a, b) => new Date(b.archivedAt) - new Date(a.archivedAt));
+    res.set('Cache-Control', 'no-store');
+    res.json({ orders: archived.map(publicOrder) });
+  } catch (e) {
+    console.error('Archived reports load error:', e);
+    res.status(500).json({ error: 'تعذر تحميل الطلبات المؤرشفة.' });
+  }
 });
 
 app.post('/api/orders', async (req, res) => {
@@ -515,8 +530,17 @@ app.patch('/api/orders/:id/status', async (req, res) => {
 
     // Update Shopify first. If that fails, keep the local status unchanged.
     const shopifySync = await syncShopifyOrderTag(order, status);
+    const now = new Date().toISOString();
+    const previousStatus = order.status;
     order.status = status;
-    order.updatedAt = new Date().toISOString();
+    order.updatedAt = now;
+    if (status === 'delivered' && previousStatus !== 'delivered') {
+      order.deliveredAt = now;
+      delete order.archivedAt;
+    } else if (status !== 'delivered') {
+      delete order.deliveredAt;
+      delete order.archivedAt;
+    }
     await saveOrders(orders);
     res.json({ order: publicOrder(order), shopifySync });
   } catch (e) {
@@ -826,7 +850,20 @@ app.post('/webhooks/ameex', async (req, res) => {
       updatedAt: new Date().toISOString(),
       notifications: previous.notifications || { shipped: false, cityArrival: false, delivered: false }
     };
-    order.updatedAt = new Date().toISOString();
+    const now = new Date().toISOString();
+    order.updatedAt = now;
+    const normalizedStatus = status.toUpperCase();
+    const deliveredStatus = ['DELIVERED', 'DELIVERED_TO_CUSTOMER', 'RECEIVED_BY_CUSTOMER'].includes(normalizedStatus);
+    if (deliveredStatus && order.status !== 'delivered') {
+      order.status = 'delivered';
+      order.deliveredAt = now;
+      delete order.archivedAt;
+    } else if (!deliveredStatus && order.status === 'delivered') {
+      // If AMEEX corrects/reverses a delivery event, return the order to the active board.
+      order.status = 'shipped';
+      delete order.deliveredAt;
+      delete order.archivedAt;
+    }
     await saveOrders(orders);
 
     console.log(`AMEEX tracking updated for ${order.id} (${trackingCode}): ${status}`);
@@ -858,8 +895,41 @@ app.post('/webhooks/whatsapp', async (req, res) => {
   }
 });
 
+// Automatically archive delivered orders 48 hours after their delivery timestamp.
+// The order remains in PostgreSQL/JSON storage and is available from Reports.
+const ARCHIVE_AFTER_MS = 48 * 60 * 60 * 1000;
+let archiveRunInProgress = false;
+
+async function archiveDeliveredOrders() {
+  if (archiveRunInProgress) return;
+  archiveRunInProgress = true;
+  try {
+    const orders = await readOrders();
+    const now = Date.now();
+    let changed = false;
+    for (const order of orders) {
+      if (order.status !== 'delivered' || order.archivedAt) continue;
+      // Legacy delivered orders without deliveredAt use updatedAt, then createdAt.
+      const deliveredTimestamp = Date.parse(order.deliveredAt || order.updatedAt || order.createdAt || '');
+      if (!Number.isFinite(deliveredTimestamp)) continue;
+      if (now - deliveredTimestamp >= ARCHIVE_AFTER_MS) {
+        order.archivedAt = new Date().toISOString();
+        changed = true;
+        console.log(`Order automatically archived after 48 hours: ${order.id}`);
+      }
+    }
+    if (changed) await saveOrders(orders);
+  } catch (error) {
+    console.error('Automatic order archive failed:', error.message);
+  } finally {
+    archiveRunInProgress = false;
+  }
+}
+
 initializeStorage().then(() => {
   app.listen(PORT, () => {
+    archiveDeliveredOrders();
+    setInterval(archiveDeliveredOrders, 60 * 1000);
     console.log(`RIFNA Confirm listening on port ${PORT}`);
     console.log(`Storage mode: ${USE_POSTGRES ? 'PostgreSQL' : 'local JSON fallback'}`);
     if (!process.env.ADMIN_USERNAME || !process.env.ADMIN_PASSWORD) {

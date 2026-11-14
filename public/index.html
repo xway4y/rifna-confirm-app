@@ -145,6 +145,9 @@ html,body{width:100%;min-width:0;overflow-x:hidden}
  </div>
  <div class="panel-head" style="margin-top:24px"><h2 id="reportBreakdownTitle">تفصيل يومي</h2><span class="sub" id="reportPeriodHint">يتم تحديث التقارير تلقائياً مع الطلبات</span></div>
  <div class="table-wrap"><table style="min-width:650px"><thead><tr><th>الفترة</th><th>إجمالي الطلبات</th><th>مؤكدة</th><th>ملغاة</th><th>معدل التأكيد</th><th>قيمة المؤكد (DH)</th></tr></thead><tbody id="reportRows"><tr><td colspan="6" class="empty">لا توجد بيانات بعد</td></tr></tbody></table></div>
+ <div class="panel-head" style="margin-top:28px"><h2>الطلبات المؤرشفة</h2><input id="archiveSearch" type="search" placeholder="ابحث برقم الطلب أو اسم العميل أو الهاتف" style="border:1px solid var(--line);background:white;border-radius:9px;padding:10px 12px;min-width:min(340px,100%)"></div>
+ <div class="sub" id="archiveSummary" style="margin-bottom:12px">تُؤرشف الطلبات المسلّمة تلقائياً بعد 48 ساعة.</div>
+ <div class="table-wrap"><table style="min-width:760px"><thead><tr><th>رقم الطلب</th><th>العميل</th><th>الهاتف</th><th>المبلغ</th><th>تاريخ التسليم</th><th>تاريخ الأرشفة</th></tr></thead><tbody id="archivedOrderRows"><tr><td colspan="6" class="empty">جارٍ تحميل الأرشيف…</td></tr></tbody></table></div>
 </div>
 </section>
 <section id="settingsView" hidden><div class="panel"><div class="panel-head"><h2>إعدادات الخدمة</h2></div><p><strong>المتجر:</strong> RIFNA Shopify</p><p><strong>لغة الرسالة:</strong> العربية الفصحى</p><p><strong>قناة التأكيد:</strong> WhatsApp Business Platform</p><p><strong>حالة التكامل:</strong> <span id="integrationStatus">جارٍ فحص إعدادات WhatsApp…</span></p><p><strong>حالة Webhook:</strong> <span id="webhookStatus">جارٍ الفحص…</span></p><p><strong>حالة قالب الرسالة:</strong> <span id="templateStatus">جارٍ الفحص…</span></p><button class="btn primary" id="settingsInfo">إعادة فحص متطلبات الربط</button></div></section>
@@ -154,6 +157,7 @@ html,body{width:100%;min-width:0;overflow-x:hidden}
 <div class="modal-back" id="deleteModalBack" role="dialog" aria-modal="true" aria-labelledby="deleteModalTitle"><div class="modal"><h2 id="deleteModalTitle">تأكيد حذف الطلب</h2><p class="delete-warning" id="deleteModalText">هل تريد حذف هذا الطلب من لوحة RIFNA فقط؟</p><div class="modal-actions"><button class="btn" id="cancelDelete">تراجع</button><button class="btn" id="confirmDelete" style="background:#a31620;color:white;border-color:#a31620">حذف من اللوحة</button></div></div></div>
 <script>
 let orders=[];
+let archivedOrders=[];
 let pendingDeleteId=null;
 const labels={pending:'في انتظار التأكيد',confirmed:'مؤكد',shipped:'تم الشحن',out_for_delivery:'خارج للتوصيل',delivered:'تم التسليم',returned:'مرتجع',cancelled:'ملغى'};
 const boardStatuses=['pending','confirmed','shipped','out_for_delivery','delivered','returned'];
@@ -250,6 +254,30 @@ function render(){
  
  renderReports();
 }
+async function loadArchivedOrders(){
+ try{
+  const data=await api('/api/reports/orders');
+  archivedOrders=data.orders||[];
+  renderArchivedOrders();
+  renderReports();
+ }catch(error){
+  document.getElementById('archivedOrderRows').innerHTML=`<tr><td colspan="6" class="empty">${escapeHtml(error.message)}</td></tr>`;
+ }
+}
+function renderArchivedOrders(){
+ const query=(document.getElementById('archiveSearch')?.value||'').trim().toLowerCase();
+ const matches=archivedOrders.filter(o=>`${o.id||''} ${o.name||''} ${o.phone||''}`.toLowerCase().includes(query));
+ const tbody=document.getElementById('archivedOrderRows');
+ document.getElementById('archiveSummary').textContent=`${archivedOrders.length} طلب مؤرشف — الأرشفة تلقائية بعد 48 ساعة من التسليم.`;
+ if(!matches.length){
+  tbody.innerHTML='<tr><td colspan="6" class="empty">لا توجد طلبات مؤرشفة مطابقة لبحثك.</td></tr>';
+  return;
+ }
+ const fmt=value=>{if(!value)return '—';const d=new Date(value);return Number.isNaN(d.getTime())?'—':d.toLocaleString('ar-MA')};
+ tbody.innerHTML=matches.map(o=>`<tr><td>${escapeHtml(o.id||'')}</td><td>${escapeHtml(o.name||'')}</td><td>${escapeHtml(o.phone||'')}</td><td>${Number(o.amount||0).toLocaleString('en-US')} DH</td><td>${fmt(o.deliveredAt||o.updatedAt)}</td><td>${fmt(o.archivedAt)}</td></tr>`).join('');
+}
+document.getElementById('archiveSearch').addEventListener('input',renderArchivedOrders);
+
 function reportDate(order){
  const raw=order.createdAt||order.date||'';
  const m=String(raw).match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
@@ -271,7 +299,8 @@ function renderReports(){
  const mode=selector.value||'daily';const now=new Date();let start=null;
  if(mode==='daily'){start=new Date(now);start.setHours(0,0,0,0);start.setDate(start.getDate()-6);}
  else if(mode==='weekly'){start=new Date(now);start.setHours(0,0,0,0);start.setDate(start.getDate()-27);}
- const dated=orders.map(o=>({order:o,date:reportDate(o)})).filter(x=>x.date && (!start||x.date>=start));
+ const reportOrders=[...orders,...archivedOrders.filter(a=>!orders.some(o=>String(o.id)===String(a.id)))];
+ const dated=reportOrders.map(o=>({order:o,date:reportDate(o)})).filter(x=>x.date && (!start||x.date>=start));
  const subset=dated.map(x=>x.order);const total=subset.length;const confirmed=subset.filter(isReportConfirmed);const cancelled=subset.filter(isReportCancelled);
  const rate=(n)=>total?Math.round(n/total*100):0;
  const money=n=>Number(n||0).toLocaleString('en-US',{maximumFractionDigits:2});
@@ -294,7 +323,8 @@ document.getElementById('reportPeriod').addEventListener('change',renderReports)
 document.getElementById('exportReportBtn').addEventListener('click',()=>{
  const mode=document.getElementById('reportPeriod').value;const now=new Date();let start=null;
  if(mode==='daily'){start=new Date(now);start.setHours(0,0,0,0);start.setDate(start.getDate()-6);}else if(mode==='weekly'){start=new Date(now);start.setHours(0,0,0,0);start.setDate(start.getDate()-27);}
- const rows=orders.map(o=>({o,d:reportDate(o)})).filter(x=>x.d&&(!start||x.d>=start));
+ const reportOrders=[...orders,...archivedOrders.filter(a=>!orders.some(o=>String(o.id)===String(a.id)))];
+ const rows=reportOrders.map(o=>({o,d:reportDate(o)})).filter(x=>x.d&&(!start||x.d>=start));
  const csv='Order,Customer,Amount,Status,Date\n'+rows.map(({o})=>[o.id,o.name,o.amount,labels[o.status]||o.status,o.date||o.createdAt].map(v=>'"'+String(v??'').replaceAll('"','""')+'"').join(',')).join('\n');
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv;charset=utf-8;'}));a.download='rifna-confirm-report-'+mode+'.csv';a.click();URL.revokeObjectURL(a.href);toast('تم تصدير التقرير بنجاح.');
 });
@@ -332,7 +362,7 @@ document.getElementById('confirmDelete').addEventListener('click',async()=>{
  }catch(error){toast(error.message)}
  finally{button.disabled=false}
 });
-document.querySelectorAll('.nav button').forEach(b=>b.addEventListener('click',()=>{document.querySelectorAll('.nav button').forEach(x=>x.classList.remove('active'));b.classList.add('active');let v=b.dataset.view;['orders','reports','settings'].forEach(x=>document.getElementById(x+'View').hidden=x!==v);document.getElementById('pageTitle').textContent={orders:'لوحة تأكيد الطلبات',reports:'التقارير والإحصائيات',settings:'إعدادات الخدمة'}[v];document.getElementById('pageSub').textContent={orders:'تتبع الطلبات وحالة التأكيد في مكان واحد.',reports:'مؤشرات الأداء والمبيعات حسب الفترة اليومية والأسبوعية.',settings:'إعدادات الربط الأساسية لخدمة RIFNA Confirm.'}[v];document.getElementById('addBtn').style.display=v==='orders'?'':'none';document.getElementById('exportBtn').style.display=v==='orders'?'':'none';document.getElementById('exportReportBtn').style.display=v==='reports'?'':'none';if(v==='reports')renderReports()}));
+document.querySelectorAll('.nav button').forEach(b=>b.addEventListener('click',()=>{document.querySelectorAll('.nav button').forEach(x=>x.classList.remove('active'));b.classList.add('active');let v=b.dataset.view;['orders','reports','settings'].forEach(x=>document.getElementById(x+'View').hidden=x!==v);document.getElementById('pageTitle').textContent={orders:'لوحة تأكيد الطلبات',reports:'التقارير والإحصائيات',settings:'إعدادات الخدمة'}[v];document.getElementById('pageSub').textContent={orders:'تتبع الطلبات وحالة التأكيد في مكان واحد.',reports:'مؤشرات الأداء والمبيعات حسب الفترة اليومية والأسبوعية.',settings:'إعدادات الربط الأساسية لخدمة RIFNA Confirm.'}[v];document.getElementById('addBtn').style.display=v==='orders'?'':'none';document.getElementById('exportBtn').style.display=v==='orders'?'':'none';document.getElementById('exportReportBtn').style.display=v==='reports'?'':'none';if(v==='reports'){loadArchivedOrders();renderReports()}}));
 const modal=document.getElementById('modalBack');document.getElementById('addBtn').onclick=()=>modal.classList.add('show');document.getElementById('closeModal').onclick=()=>modal.classList.remove('show');modal.addEventListener('click',e=>{if(e.target===modal)modal.classList.remove('show')});document.getElementById('saveOrder').onclick=async()=>{let name=document.getElementById('newName').value.trim(),phone=document.getElementById('newPhone').value.trim(),amount=Number(document.getElementById('newAmount').value);if(!name||!phone||amount<=0){toast('يرجى إدخال الاسم والهاتف ومبلغ صحيح.');return}const button=document.getElementById('saveOrder');button.disabled=true;try{const data=await api('/api/orders',{method:'POST',body:JSON.stringify({name,phone,amount})});orders.unshift(data.order);modal.classList.remove('show');document.getElementById('newName').value='';document.getElementById('newPhone').value='';document.getElementById('newAmount').value='';render();toast('تم حفظ الطلب بنجاح.')}catch(e){toast(e.message)}finally{button.disabled=false}};
 // Dark mode: persist the user's choice and update the toggle label.
 const themeBtn=document.getElementById('themeBtn');
@@ -372,6 +402,7 @@ async function refreshIntegrationStatus(){
 document.getElementById('settingsInfo').onclick=refreshIntegrationStatus;
 refreshIntegrationStatus();
 loadOrders();
+loadArchivedOrders();
 // مزامنة الطلبات والحالات تلقائياً كل 10 ثوانٍ دون إعادة تحميل الصفحة.
 setInterval(()=>loadOrders({silent:false}),10000);
 </script></body></html>
