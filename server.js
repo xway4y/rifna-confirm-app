@@ -559,7 +559,7 @@ async function sendWhatsApp(payload) {
 async function sendOrderConfirmation(order) {
   const to = normalizeWhatsAppPhone(order.phone);
   if (!to) throw new Error('Customer phone number is missing or invalid.');
-  const amount = `${Number(order.amount || 0).toLocaleString('en-US')} درهم`;
+  const amount = Number(order.amount || 0).toLocaleString('en-US');
   return sendWhatsApp({
     to,
     type: 'template',
